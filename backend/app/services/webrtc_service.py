@@ -682,7 +682,7 @@ class WebRTCPeerSession:
                                 speaker_id=speaker_id,
                                 emotion_id=emotion_id,
                                 length_scale=length_scale,
-                                phone_lang=self.phone_digit_style,
+                                phone_lang="en",
                             )
                         )
                     )
@@ -842,7 +842,7 @@ class WebRTCPeerSession:
                                 speaker_id=speaker_id,
                                 emotion_id=emotion_id,
                                 length_scale=length_scale,
-                                phone_lang=self.phone_digit_style,
+                                phone_lang="en",
                                 cancel_check=cancel_event.is_set,
                             )
                         )
@@ -1114,6 +1114,7 @@ class WebRTCPeerSession:
             reply_text = ""
             raw_llm_text = ""
             guardrail_reason: Optional[str] = None
+            llm_decision: Optional[Dict[str, Any]] = None
             session_store = get_session_store()
             if llm.is_hospital_booking_prompt():
                 is_new_session = len(history) == 0
@@ -1140,12 +1141,33 @@ class WebRTCPeerSession:
                         )
                 self._cancelled_phone_prefix = ""
 
+                # Let Gemma 4 E2B semantically read conversational/negated/self-corrected utterances
+                # and select the exact final intent & decision before rendering the state template!
+                if llm.should_analyze_turn_with_gemma(
+                    user_text,
+                    prior_booking=session_rec["booking"],
+                    prior_last_assistant=session_rec.get("last_assistant_text", ""),
+                ):
+                    async with queue.acquire("llm"):
+                        if cancel_event.is_set():
+                            return
+                        llm_decision = await llm.analyze_user_turn_intent(
+                            user_text,
+                            prior_booking=session_rec["booking"],
+                            prior_last_assistant=session_rec.get("last_assistant_text", ""),
+                        )
+                    if llm_decision is not None:
+                        metrics["llm_intent_ms"] = llm_decision.get("latency_ms", 0.0)
+                    if cancel_event.is_set():
+                        return
+
                 mem_state = build_hospital_memory_state(
                     history,
                     user_text,
                     prior_booking=session_rec["booking"],
                     prior_last_assistant=session_rec.get("last_assistant_text", ""),
                     system_prompt_text=llm.prompt_manager.get_system_prompt(),
+                    llm_decision=llm_decision,
                 )
                 session_store.save_user_turn(
                     self.peer_id,
@@ -1179,7 +1201,7 @@ class WebRTCPeerSession:
                     except TTSServiceError as load_err:
                         logger.warning("WebRTC TTS pre-warm failed: %s", load_err)
 
-                async def _ninada_tts_worker() -> None:
+                async def _indic_tiny_tts_worker() -> None:
                     nonlocal tts_total_gen_ms, tts_chunks_sent, first_audio_offset_ms, used_binary_audio_dc, replay_sr
                     seq = 0
                     loop = asyncio.get_running_loop()
@@ -1196,7 +1218,7 @@ class WebRTCPeerSession:
                                     speaker_id=speaker_id,
                                     emotion_id=emotion_id,
                                     length_scale=length_scale,
-                                    phone_lang=self.phone_digit_style,
+                                    phone_lang="en",
                                     cancel_check=cancel_event.is_set,
                                 ):
                                     if cancel_event.is_set():
@@ -1205,7 +1227,7 @@ class WebRTCPeerSession:
                             except TTSServiceError as tts_err:
                                 logger.warning("Skipping non-synthesizable WebRTC TTS clause: %s", tts_err)
                             except Exception as exc:
-                                logger.warning("WebRTC Ninada TTS slice error: %s", exc)
+                                logger.warning("WebRTC Indic Tiny TTS slice error: %s", exc)
                             finally:
                                 loop.call_soon_threadsafe(slice_q.put_nowait, None)
 
@@ -1252,7 +1274,7 @@ class WebRTCPeerSession:
                         finally:
                             await producer
 
-                tts_worker_task = asyncio.create_task(_ninada_tts_worker())
+                tts_worker_task = asyncio.create_task(_indic_tiny_tts_worker())
 
             stream_buf = ""
             sentences_enqueued = 0
@@ -1529,6 +1551,8 @@ class WebRTCPeerSession:
                 }
                 if booking_tool_result_log is not None:
                     log_payload["booking_tool_result"] = booking_tool_result_log
+                if llm_decision is not None:
+                    log_payload["llm_decision"] = llm_decision
                 if raw_stt_text and raw_stt_text != user_text:
                     log_payload["raw_stt_text"] = raw_stt_text
                 if guardrail_reason:
@@ -1559,7 +1583,7 @@ class WebRTCPeerSession:
                         speaker_id=speaker_id,
                         emotion_id=emotion_id,
                         length_scale=length_scale,
-                        phone_lang=self.phone_digit_style,
+                        phone_lang="en",
                     )
                 if cancel_event.is_set():
                     return

@@ -369,7 +369,7 @@ export function useVoiceAssistant() {
           ttsRef.current?.setPlaybackGain(next.ttsVolumeBoost);
         }
         if (patch.ttsLengthScale !== undefined || patch.ttsExecutionMode !== undefined) {
-          // Keep Web Audio playbackRate at 1.0 in backend-onnx mode so Ninada's neural length_scale
+          // Keep Web Audio playbackRate at 1.0 in backend-onnx mode so Indic Tiny TTS's neural length_scale
           // controls speed natively without pitch-shifting or cancelling out .env TTS_VOICE_SPEED!
           ttsRef.current?.setPlaybackRate(
             next.ttsExecutionMode === "browser-onnx" ? 1.0 / next.ttsLengthScale : 1.0
@@ -643,7 +643,7 @@ export function useVoiceAssistant() {
           await ttsRef.current.waitForQueueIdle();
         } catch (fallbackErr) {
           setErrorBanner(
-            `Ninada v5.1.2 TTS synthesis failed: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`
+            `Indic Tiny TTS synthesis failed: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}`
           );
         }
       } finally {
@@ -664,7 +664,7 @@ export function useVoiceAssistant() {
     client.setRemoteAudioMuted(muteRemote);
     client.setPlaybackGain(settingsRef.current.ttsVolumeBoost);
     ttsRef.current.setPlaybackGain(settingsRef.current.ttsVolumeBoost);
-    // Keep Web Audio playbackRate at 1.0 in backend-onnx mode so Ninada ONNX length_scale controls speed cleanly
+    // Keep Web Audio playbackRate at 1.0 in backend-onnx mode so Indic Tiny TTS ONNX length_scale controls speed cleanly
     ttsRef.current.setPlaybackRate(
       settingsRef.current.ttsExecutionMode === "browser-onnx"
         ? 1.0 / settingsRef.current.ttsLengthScale

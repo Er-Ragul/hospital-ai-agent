@@ -155,7 +155,7 @@ async def load_model(model_id: str) -> Dict[str, Any]:
             elif model_id == "parakeet_tamil_stt":
                 stt = get_stt_service()
                 await asyncio.to_thread(stt.load, True)
-            elif model_id == "ninada_tts":
+            elif model_id == "indic_tiny_tts":
                 tts = get_tts_service()
                 await asyncio.to_thread(tts.load, True)
         except Exception as exc:
@@ -172,7 +172,7 @@ async def unload_model(model_id: str) -> Dict[str, Any]:
     queue = get_inference_queue()
     if model_id == "parakeet_tamil_stt":
         get_stt_service().unload()
-    elif model_id == "ninada_tts":
+    elif model_id == "indic_tiny_tts":
         get_tts_service().unload()
     queue.release_unused_memory()
     return get_model_manager().get_all_statuses()
@@ -262,7 +262,7 @@ async def generate_tts(body: TTSRequest) -> Response:
         "X-TTS-Generation-Ms": str(result.generation_ms),
         "X-Audio-Duration-S": str(result.duration_s),
         "X-Sample-Rate": str(result.sample_rate),
-        "X-TTS-Model": "gnumanth/ninada",
+        "X-TTS-Model": "sulabhkatiyar/indic-tiny-tts-tamil",
         "X-TTS-Speaker-Id": str(result.speaker_id),
         "X-TTS-Emotion-Id": str(result.emotion_id),
         "Cache-Control": "no-store",

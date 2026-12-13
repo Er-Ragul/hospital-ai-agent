@@ -25,6 +25,7 @@ from app.services.booking_tool_service import (
     RESCHEDULE_APPOINTMENT_TOOL,
     REVOKE_CANCELLATION_TOOL,
     BookingToolResult,
+    _parse_loose_gemma_object,
     build_cancel_appointment_payload,
     build_check_appointment_payload,
     build_reschedule_appointment_payload,
@@ -1119,6 +1120,163 @@ class LlamaCppLLMService:
             "confirmed": False,
             "action_code_next": "VERIFY",
         }
+
+    @staticmethod
+    def should_analyze_turn_with_gemma(
+        user_text: str,
+        *,
+        prior_booking: Optional[Dict[str, Any]] = None,
+        prior_last_assistant: str = "",
+    ) -> bool:
+        """Decide whether Gemma 4 E2B should semantically analyze the caller's utterance before template routing.
+
+        Runs Gemma on all conversational/multi-clause utterances, self-corrections, negations,
+        or cancel/reschedule/revoke turns while keeping trivial 1-2 word pure-slot replies
+        (e.g. '52', '7010623482', 'பானு') ultra-fast.
+        """
+        txt = (user_text or "").strip()
+        if not txt:
+            return False
+        # Pure phone number or pure bare age needs zero LLM reasoning
+        if re.fullmatch(r"[\d\s+\-.,?!]+", txt):
+            return False
+        words = txt.split()
+        # Any utterance with 4+ words or intent/negation/self-correction cues gets Gemma reasoning!
+        if len(words) >= 4:
+            return True
+        if re.search(
+            r"\b(?:reschedule|resedule|residual|cancel|revoke|restore|book|sorry|but|not|no|wrong|instead|confirm|change|update|postpone)\b|"
+            r"கேன்சல்|கான்சல்|ரத்து|ரீஷெட்யூல்|ரீசெட்யூல்|ரிவோக்|வேண்டாம்|வேணாம்|கிடையாது|இல்ல|தப்பு|தப்பா|மாத்த|புக்|சாரி|ஆனா",
+            txt,
+            re.IGNORECASE,
+        ):
+            return True
+        prior_intent = str((prior_booking or {}).get("intent") or "book").lower()
+        if prior_intent in ("cancel", "reschedule", "revoke") and len(words) >= 2:
+            return True
+        return False
+
+    async def analyze_user_turn_intent(
+        self,
+        user_text: str,
+        *,
+        prior_booking: Optional[Dict[str, Any]] = None,
+        prior_last_assistant: str = "",
+        timeout_seconds: float = 5.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Use local Gemma 4 E2B to reason over the full Tamil/Tanglish/English utterance and return a
+        strict JSON intent & decision object.
+
+        Handles mid-sentence self-corrections ('reschedule பண்ணிக்கலாம், sorry cancel பண்ணிக்கலாம்'),
+        negations ('reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்'), past-vs-present mentions
+        ('recent-ஆ reschedule பண்ணியிருந்தேன், இப்ப cancel பண்ணணும்'), and phone corrections
+        ('1234567890 கிடையாது, sorry 1234567891').
+        """
+        txt = (user_text or "").strip()
+        if not txt:
+            return None
+
+        pb = prior_booking or {}
+        ctx_summary = json.dumps(
+            {
+                "current_intent": pb.get("intent") or "book",
+                "lookup_status": pb.get("lookup_status"),
+                "phone_number": pb.get("phone_number"),
+                "appointment_date": pb.get("appointment_date"),
+                "verified": bool(pb.get("verified")),
+                "confirmed": bool(pb.get("confirmed")),
+                "last_assistant": (prior_last_assistant or "")[:220],
+            },
+            ensure_ascii=False,
+        )
+
+        system_prompt = (
+            "You are a precise Tamil/Tanglish/English hospital appointment NLU classifier. "
+            "Read the ENTIRE caller utterance carefully before deciding. Follow these strict rules:\n"
+            "1. SELF-CORRECTION: If the caller starts with one intent and corrects themselves (e.g. 'sorry', 'இல்ல', 'but', 'அது இல்ல'), "
+            "ONLY select their FINAL intended action.\n"
+            "   Example: 'reschedule பண்ணிக்கலாம்னு இருக்கேன், sorry cancel பண்ணிக்கலாம்' -> intent='cancel'.\n"
+            "2. NEGATION: NEVER pick an option followed by வேண்டாம் / வேணாம் / கிடையாது / இல்ல / no / not / don't.\n"
+            "   Example: 'இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்' -> intent='cancel', decision='confirm_cancel'.\n"
+            "3. PAST TENSE vs PRESENT REQUEST: Ignore past history like 'ஏற்கனவே book பண்ணிருந்தேன்' or 'recent-ஆ reschedule பண்ணியிருந்தேன்'; "
+            "pick ONLY what the caller wants to do NOW.\n"
+            "4. PHONE CORRECTION: If the caller says one phone number is wrong ('கிடையாது', 'தப்பு', 'sorry') and gives another 10-digit number, "
+            "put ONLY the final valid 10-digit number in 'corrected_phone'. Otherwise null.\n"
+            "5. Respond ONLY with a compact valid JSON object with keys:\n"
+            '{"intent":"book|reschedule|cancel|revoke|keep",'
+            '"decision":"confirm_cancel|switch_to_reschedule|abort_cancel|confirm_reschedule|abort_reschedule|confirm_booking|book_new|decline_booking|provide_info|correction|goodbye|keep",'
+            '"corrected_phone":null}'
+        )
+        user_prompt = f"CONTEXT: {ctx_summary}\nCALLER UTTERANCE: {txt}\nReturn JSON only."
+
+        payload: Dict[str, Any] = {
+            "model": self.settings.llama_cpp_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "max_tokens": 96,
+            "response_format": {"type": "json_object"},
+        }
+
+        t0 = time.perf_counter()
+        try:
+            timeout = httpx.Timeout(timeout_seconds, connect=min(1.5, timeout_seconds))
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(f"{self.base_url}/v1/chat/completions", json=payload)
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+        except Exception as exc:
+            logger.debug("Gemma intent analyzer skipped/unavailable (%s); using deterministic rules.", exc)
+            return None
+
+        msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+        raw_content = _THOUGHT_TAG_RE.sub("", str(msg.get("content") or "")).strip()
+        if not raw_content:
+            return None
+        parsed = _parse_loose_gemma_object(raw_content)
+        if not isinstance(parsed, dict):
+            return None
+
+        valid_intents = {"book", "reschedule", "cancel", "revoke", "keep"}
+        valid_decisions = {
+            "confirm_cancel",
+            "switch_to_reschedule",
+            "abort_cancel",
+            "confirm_reschedule",
+            "abort_reschedule",
+            "confirm_booking",
+            "book_new",
+            "decline_booking",
+            "provide_info",
+            "correction",
+            "goodbye",
+            "keep",
+        }
+        intent_val = str(parsed.get("intent") or "keep").strip().lower()
+        if intent_val not in valid_intents:
+            intent_val = "keep"
+        decision_val = str(parsed.get("decision") or "keep").strip().lower()
+        if decision_val not in valid_decisions:
+            decision_val = "keep"
+        raw_phone = parsed.get("corrected_phone")
+        phone_digits = re.sub(r"\D", "", str(raw_phone)) if raw_phone else ""
+        if len(phone_digits) != 10:
+            phone_digits = ""
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        result: Dict[str, Any] = {
+            "intent": intent_val,
+            "decision": decision_val,
+            "corrected_phone": phone_digits or None,
+            "latency_ms": elapsed_ms,
+        }
+        logger.info("Gemma semantic intent decision (%sms): %s", elapsed_ms, result)
+        return result
 
 
 _llm_instance: Optional[LlamaCppLLMService] = None

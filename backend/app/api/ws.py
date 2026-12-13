@@ -179,15 +179,32 @@ async def conversation_ws(websocket: WebSocket) -> None:
             await safe_send({"type": "state", "turn_id": turn_id, "state": "GENERATING_RESPONSE"})
             reply_text = ""
             mem_state: Optional[AppointmentMemoryState] = None
+            llm_decision: Optional[Dict[str, Any]] = None
             if llm.is_hospital_booking_prompt():
                 is_new_session = len(history) == 0
                 session_rec = session_store.load_session(ws_session_id, reset=is_new_session)
+                if llm.should_analyze_turn_with_gemma(
+                    user_text,
+                    prior_booking=session_rec["booking"],
+                    prior_last_assistant=session_rec.get("last_assistant_text", ""),
+                ):
+                    async with queue.acquire("llm"):
+                        if cancel_event.is_set():
+                            return
+                        llm_decision = await llm.analyze_user_turn_intent(
+                            user_text,
+                            prior_booking=session_rec["booking"],
+                            prior_last_assistant=session_rec.get("last_assistant_text", ""),
+                        )
+                    if cancel_event.is_set():
+                        return
                 mem_state = build_hospital_memory_state(
                     history,
                     user_text,
                     prior_booking=session_rec["booking"],
                     prior_last_assistant=session_rec.get("last_assistant_text", ""),
                     system_prompt_text=llm.prompt_manager.get_system_prompt(),
+                    llm_decision=llm_decision,
                 )
                 session_store.save_user_turn(
                     ws_session_id,
@@ -235,7 +252,7 @@ async def conversation_ws(websocket: WebSocket) -> None:
                             emotion_id=emotion_id,
                             length_scale=length_scale,
                             is_continuation=prev_ended_mid_sentence,
-                            phone_lang=phone_digit_style,
+                            phone_lang="en",
                         )
                     except TTSServiceError as tts_err:
                         logger.warning("Skipping non-synthesizable TTS chunk: %s", tts_err)
@@ -469,7 +486,7 @@ async def conversation_ws(websocket: WebSocket) -> None:
                         speaker_id=speaker_id,
                         emotion_id=emotion_id,
                         length_scale=length_scale,
-                        phone_lang=phone_digit_style,
+                        phone_lang="en",
                     )
 
                 if cancel_event.is_set():

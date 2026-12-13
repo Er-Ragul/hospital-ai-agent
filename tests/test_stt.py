@@ -7,11 +7,11 @@ import pytest
 
 from app.audio.processing import AudioValidationError, encode_wav_bytes, resample_to_16k, validate_and_prepare_pcm16k
 from app.services.stt_service import ParakeetTamilSTTService, STTServiceError
-from app.services.tts_service import NinadaTTSService
+from app.services.tts_service import IndicTinyTamilTTSService
 
 
 def test_parakeet_tamil_kili_int8_transcribes_tamil_and_tanglish_speech() -> None:
-    tts = NinadaTTSService()
+    tts = IndicTinyTamilTTSService()
     stt = ParakeetTamilSTTService()
 
     phrase = "வணக்கம், எப்படி இருக்கிறீர்கள்?"
@@ -25,7 +25,7 @@ def test_parakeet_tamil_kili_int8_transcribes_tamil_and_tanglish_speech() -> Non
     assert "வணக்கம்" in res.text, f"Expected Tamil greeting in transcription, got: {res.text!r}"
     assert any("\u0B80" <= ch <= "\u0BFF" for ch in res.text)
 
-    # Also verify pure English recognition via Ninada en_female -> Parakeet-Tamil-Kili
+    # Also verify pure English recognition via Indic Tiny TTS Tamil -> Parakeet-Tamil-Kili
     wav_en, sr_en, _, _ = tts.synthesize_waveform("Hello, welcome to Rahul Multi Speciality Hospital.")
     res_en = stt.transcribe_waveform(resample_to_16k(wav_en, sr_en, 16000), sample_rate=16000)
     assert "hospital" in res_en.text.lower(), f"Expected English word 'hospital', got: {res_en.text!r}"
@@ -156,12 +156,12 @@ def test_parakeet_bilingual_stt_converts_spoken_tamil_numbers_to_digits() -> Non
     assert detect_spoken_phone_language("7010-623482") == "en"
     assert detect_spoken_phone_language("என் வயசு முப்பது") is None
 
-    tts = NinadaTTSService()
+    tts = IndicTinyTamilTTSService()
     stt = ParakeetTamilSTTService()
     stt.load(download_if_missing=False)
     assert stt.is_bilingual_loaded is True
 
-    # Ninada VITS uses stochastic duration sampling; verify both Tamil & English phone styles cleanly
+    # Indic Tiny TTS uses stochastic flow-matching noise; verify both Tamil & English phone styles cleanly
     best_ta = None
     for _ in range(2):
         wav_ta, sr_ta, _, _ = tts.synthesize_waveform("போன் நம்பர் 7010623482.", phone_lang="ta")

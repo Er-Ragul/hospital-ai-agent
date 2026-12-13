@@ -478,10 +478,51 @@ _REVOKE_CANCEL_INTENT_RE = re.compile(
 
 _RESCHEDULE_INTENT_RE = re.compile(
     r"\b(?:re[\-]?s[ch]*edul[a-z]*|resedul[a-z]*|postpone|prepone)\b|ரீஷெட்யூல்|ரீசெட்யூல்|ரீஷெடியூல்|"
+    r"\bresidual\b(?=\s*(?:பண்ண|பண்ணி|பண்ணணும்|பண்ணனும்|பண்ணிக்கலாம்))|"
     r"(?:அப்பாயிண்ட்மென்ட்|அப்பாயிண்ட்மெண்ட்|appointment)\s*(?:date\s*|தேதி\s*)?(?:மாத்த|மாற்ற|change|update|shift|move)|"
     r"(?:வேற\s*(?:தேதி|நாள்|date)|தேதி\s*மாத்த|date\s*மாத்த|மாத்திக்கலாம்|மாத்திடலாம்|change\s*(?:my\s*|the\s*)?(?:appointment|date))",
     re.IGNORECASE,
 )
+
+_INTENT_NEGATION_AFTER_RE = re.compile(
+    r"^\s*(?:[-\s]*(?:ஆ|அ|ன்னு|பண்ண|பண்ணி|பண்ணிக்க))?\s*(?:வேண்டாம்|வேணாம்|கிடையாது|இல்ல(?:ங்க)?|இல்லை(?:ங்க)?|பண்ண\s*வேண்டாம்|பண்ண\s*வேணாம்)",
+    re.IGNORECASE,
+)
+_INTENT_NEGATION_BEFORE_RE = re.compile(
+    r"(?:\b(?:don'?t|do\s+not|not|no|never)\s+(?:want\s+(?:to\s+)?)?)$",
+    re.IGNORECASE,
+)
+_INTENT_PAST_TENSE_AFTER_RE = re.compile(
+    r"^\s*(?:[-\s]*(?:ன்னு|னு|ஆ))?\s*(?:பண்ணி(?:யி)?ருந்தேன்|போட்டிருந்தேன்|ஆயிடுச்சு|ஆயிருக்கு|ஆகிடுச்சு)",
+    re.IGNORECASE,
+)
+
+
+def _detect_final_intent_in_utterance(text: str) -> Optional[str]:
+    """Resolve the caller's FINAL non-negated, non-past-tense appointment intent in an utterance.
+
+    Properly handles:
+      - Negations: 'இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்' -> 'cancel'
+      - Mid-sentence self-corrections: 'reschedule பண்ணிக்கலாம்னு இருக்கேன், sorry cancel பண்ணிக்கலாம்' -> 'cancel'
+      - Past-tense background: 'recent-ஆ reschedule-ன்னு பண்ணியிருந்தேன், இப்ப cancel பண்ணணும்' -> 'cancel'
+    """
+    candidates: List[Tuple[int, str]] = []
+
+    for pat, label in ((_CANCEL_INTENT_RE, "cancel"), (_RESCHEDULE_INTENT_RE, "reschedule")):
+        for m in pat.finditer(text):
+            after = text[m.end() : m.end() + 36]
+            before = text[max(0, m.start() - 24) : m.start()]
+            if _INTENT_NEGATION_AFTER_RE.search(after) or _INTENT_NEGATION_BEFORE_RE.search(before):
+                continue
+            if _INTENT_PAST_TENSE_AFTER_RE.search(after):
+                continue
+            candidates.append((m.start(), label))
+
+    if not candidates:
+        return None
+    # The LAST active (non-negated, non-past-tense) intent mentioned in the utterance reflects self-corrections!
+    candidates.sort(key=lambda x: x[0])
+    return candidates[-1][1]
 
 _DECLINE_RE = re.compile(
     r"^\s*(?:இல்ல|இல்லை|வேண்டாம்|வேணாம்|பரவாயில்ல|பரவால்ல|no|nope|nah|don't|dont|not\s*now|cancel\s*வேண்டாம்)(?:ங்க|பா)?[\s.,!?]*$",
@@ -729,26 +770,63 @@ def _is_valid_phone(digits: str) -> bool:
     return len(digits) == 10 and digits.isdigit() and len(set(digits)) >= 3
 
 
-def _extract_phone(text: str) -> Optional[str]:
+_PHONE_NEGATED_AFTER_RE = re.compile(
+    r"^\s*[.,]?\s*(?:கிடையாது|இல்ல(?:ங்க)?|இல்லை(?:ங்க)?|தப்பு|தப்பா|ராங்|\bwrong\b|\bnot\b)",
+    re.IGNORECASE,
+)
+_PHONE_NEGATED_BEFORE_RE = re.compile(r"(?:\bnot\b|\bwrong\b)\s*$", re.IGNORECASE)
+
+
+def _extract_all_phones(text: str) -> List[Tuple[str, bool]]:
+    """Return `(digits, is_negated)` for every valid 10-digit phone number found in `text`."""
+    results: List[Tuple[str, bool]] = []
+    seen_spans: List[Tuple[int, int]] = []
     for candidate in (text, convert_spoken_tamil_numbers_to_digits(text)):
-        # 1. Exact 10-digit (with optional +91 prefix)
-        m = _PHONE_RE.search(candidate)
-        if m and _is_valid_phone(m.group(1)):
-            return m.group(1)
-        # 2. 12-digit Indian country code (91[6-9]XXXXXXXXX) or 11-digit trunk zero (0[6-9]XXXXXXXXX)
-        m_cc = re.search(r"(?<!\d)(?:91|0)([6-9]\d{9})(?!\d)", candidate)
-        if m_cc and _is_valid_phone(m_cc.group(1)):
-            return m_cc.group(1)
-        # 3. Spaced / hyphenated phone groups (e.g. "70106 23482", "07010-623482", "91 70106 23482")
-        m2 = _PHONE_GROUPED_RE.search(candidate)
-        if m2:
+        matches: List[Tuple[int, int, str]] = []
+        for m in _PHONE_RE.finditer(candidate):
+            if _is_valid_phone(m.group(1)):
+                matches.append((m.start(), m.end(), m.group(1)))
+        for m_cc in re.finditer(r"(?<!\d)(?:91|0)([6-9]\d{9})(?!\d)", candidate):
+            if _is_valid_phone(m_cc.group(1)):
+                matches.append((m_cc.start(), m_cc.end(), m_cc.group(1)))
+        for m2 in _PHONE_GROUPED_RE.finditer(candidate):
             digits = re.sub(r"\D", "", m2.group(1))
             if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
                 digits = digits[2:]
             elif len(digits) == 11 and digits.startswith("0") and digits[1] in "6789":
                 digits = digits[1:]
             if _is_valid_phone(digits):
-                return digits
+                matches.append((m2.start(), m2.end(), digits))
+        if matches:
+            matches.sort(key=lambda x: x[0])
+            for st, en, digs in matches:
+                if any(st < s_en and en > s_st for s_st, s_en in seen_spans):
+                    continue
+                seen_spans.append((st, en))
+                after = candidate[en : en + 24]
+                before = candidate[max(0, st - 16) : st]
+                is_neg = bool(_PHONE_NEGATED_AFTER_RE.search(after) or _PHONE_NEGATED_BEFORE_RE.search(before))
+                results.append((digs, is_neg))
+            break
+    return results
+
+
+def _extract_phone(text: str, *, preferred_phone: Optional[str] = None) -> Optional[str]:
+    """Extract the caller's intended 10-digit phone number, skipping negated numbers and taking self-corrections.
+
+    Example: '1234567890 கிடையாது. sorry 1234567891.' -> '1234567891'.
+    """
+    all_phones = _extract_all_phones(text)
+    if not all_phones:
+        return None
+    non_negated = [d for d, neg in all_phones if not neg]
+    if preferred_phone and _is_valid_phone(preferred_phone):
+        all_digits = {d for d, _ in all_phones}
+        if preferred_phone in all_digits:
+            return preferred_phone
+    if non_negated:
+        # When caller self-corrects ('1234567890, sorry 1234567891'), the LAST valid number wins!
+        return non_negated[-1]
     return None
 
 
@@ -1296,12 +1374,21 @@ def build_hospital_memory_state(
     prior_last_assistant: str = "",
     system_prompt_text: Optional[str] = None,
     reference_date: Optional[date] = None,
+    llm_decision: Optional[Dict[str, Any]] = None,
 ) -> AppointmentMemoryState:
-    """Parse durable session JSON + conversation history and current turn into AppointmentMemoryState."""
+    """Parse durable session JSON + conversation history + optional Gemma semantic decision into AppointmentMemoryState."""
     state = AppointmentMemoryState()
     templates = parse_state_templates(system_prompt_text)
     ref_date = reference_date or datetime.now().astimezone().date()
     prior_msgs = history or []
+    llm_dec = llm_decision if isinstance(llm_decision, dict) else {}
+    llm_intent = str(llm_dec.get("intent") or "").strip().lower()
+    if llm_intent not in ("book", "reschedule", "cancel", "revoke"):
+        llm_intent = ""
+    llm_action_dec = str(llm_dec.get("decision") or "").strip().lower()
+    llm_preferred_phone = re.sub(r"\D", "", str(llm_dec.get("corrected_phone") or ""))
+    if not _is_valid_phone(llm_preferred_phone):
+        llm_preferred_phone = ""
 
     assistant_turns = [m.get("content", "") for m in prior_msgs if m.get("role") == "assistant" and m.get("content")]
     state.turn_number = len(assistant_turns) + 1
@@ -1394,8 +1481,18 @@ def build_hospital_memory_state(
             state.action_completed = False
             state.user_confirmed = False
 
+        # Resolve negation- & self-correction-aware intent (combining Gemma semantic decision when available)
+        detected_intent = _detect_final_intent_in_utterance(content)
+        if is_current and llm_intent:
+            if llm_intent == "revoke":
+                detected_intent = "revoke"
+            elif llm_intent in ("cancel", "reschedule"):
+                detected_intent = llm_intent
+            elif llm_intent == "book" and llm_action_dec == "book_new":
+                detected_intent = "book"
+
         # 1. Detect caller wanting to REVOKE a cancellation (check BEFORE cancel intent!)
-        if _REVOKE_CANCEL_INTENT_RE.search(content):
+        if detected_intent == "revoke" or _REVOKE_CANCEL_INTENT_RE.search(content):
             if state.intent == "cancel" and state.lookup_status == "found" and not state.action_completed:
                 # Cancellation has NOT been executed yet -> caller changed their mind before cancelling!
                 pass
@@ -1418,23 +1515,35 @@ def build_hospital_memory_state(
             and state.lookup_status == "found"
             and not state.action_completed
             and (
-                _RESCHEDULE_INTENT_RE.search(content)
-                or _extract_appointment_date(content, last_assistant) is not None
+                (is_current and llm_action_dec == "switch_to_reschedule")
+                or (
+                    not (is_current and llm_action_dec in ("confirm_cancel", "abort_cancel"))
+                    and (
+                        detected_intent == "reschedule"
+                        or (
+                            detected_intent != "cancel"
+                            and _extract_appointment_date(content, last_assistant, reference_date=ref_date) is not None
+                        )
+                    )
+                )
             )
-            and not re.search(r"(?:இல்ல|வேண்டாம்|no).*?(?:cancel|கேன்சல்)", content, re.IGNORECASE)
         ):
             state.intent = "reschedule"
-            state.new_appointment_date = _extract_appointment_date(content, last_assistant)
+            cand_dt = _extract_appointment_date(content, last_assistant, reference_date=ref_date)
+            if cand_dt:
+                is_valid_dt, invalid_dt_reason = validate_appointment_date(cand_dt, reference_date=ref_date)
+                if is_valid_dt:
+                    state.new_appointment_date = cand_dt
+                elif is_current and invalid_dt_reason in ("past", "too_far"):
+                    invalid_date_current = (cand_dt, invalid_dt_reason)
             if is_current:
                 extracted_on_current["intent"] = "reschedule"
                 if state.new_appointment_date:
                     reschedule_date_updated_on_current = True
                     extracted_on_current["new_appointment_date"] = state.new_appointment_date
             continue
-        # 3. Detect caller switching to CANCEL appointment intent
-        elif _CANCEL_INTENT_RE.search(content) and not (
-            state.intent == "cancel" and state.lookup_status == "found" and not state.action_completed
-        ):
+        # 3. Detect caller switching to CANCEL appointment intent (or staying in active cancel confirmation!)
+        elif detected_intent == "cancel":
             if state.intent != "cancel" or state.action_completed or state.already_confirmed:
                 state.intent = "cancel"
                 state.lookup_status = None
@@ -1449,7 +1558,7 @@ def build_hospital_memory_state(
                 if is_current:
                     extracted_on_current["intent"] = "cancel"
         # 4. Detect caller switching to RESCHEDULE appointment intent (guard against in-progress booking date typo fix)
-        elif _RESCHEDULE_INTENT_RE.search(content) and not (
+        elif detected_intent == "reschedule" and not (
             state.intent == "reschedule" and state.lookup_status == "found" and not state.action_completed
         ):
             is_active_booking_date_fix = bool(
@@ -1477,7 +1586,7 @@ def build_hospital_memory_state(
 
         # If previous phone lookup found NO appointment, check if caller wants to book a new one or try another phone
         if state.intent in ("cancel", "reschedule", "revoke") and state.lookup_status == "not_found":
-            new_ph_retry = _extract_phone(content)
+            new_ph_retry = _extract_phone(content, preferred_phone=(llm_preferred_phone if is_current else None))
             if new_ph_retry:
                 state.phone_number = new_ph_retry
                 state.lookup_status = None
@@ -1485,7 +1594,7 @@ def build_hospital_memory_state(
                 if is_current:
                     extracted_on_current["phone_number"] = new_ph_retry
                 continue
-            if _DECLINE_RE.match(content):
+            if _DECLINE_RE.match(content) or (is_current and llm_action_dec == "decline_booking"):
                 state.intent = "book"
                 state.lookup_status = None
                 state.matched_appointment = None
@@ -1494,9 +1603,15 @@ def build_hospital_memory_state(
                     declined_new_booking_current = True
                 continue
             if (
-                _AFFIRM_RE.match(content)
-                or _NEW_BOOKING_RE.search(content)
-                or re.search(r"புக்|book|புது|ஆமா|சரி|\byes\b|\bok\b|\bokay\b", content, re.IGNORECASE)
+                (is_current and llm_action_dec == "book_new")
+                or (
+                    not re.search(r"(?:புக்|book)\s*(?:பண்ண\s*)?(?:வேண்டாம்|வேணாம்)", content, re.IGNORECASE)
+                    and (
+                        _AFFIRM_RE.match(content)
+                        or _NEW_BOOKING_RE.search(content)
+                        or re.search(r"புக்|book|புது|ஆமா|சரி|\byes\b|\bok\b|\bokay\b", content, re.IGNORECASE)
+                    )
+                )
             ):
                 state.intent = "book"
                 state.booking_for = "self"
@@ -1521,7 +1636,7 @@ def build_hospital_memory_state(
 
         # In cancel/reschedule/revoke mode, only extract phone_number and (for reschedule) new_appointment_date
         if state.intent in ("cancel", "reschedule", "revoke") and not state.action_completed:
-            ph_cr = _extract_phone(content)
+            ph_cr = _extract_phone(content, preferred_phone=(llm_preferred_phone if is_current else None))
             if ph_cr:
                 if ph_cr != state.phone_number:
                     state.lookup_status = None
@@ -1629,7 +1744,7 @@ def build_hospital_memory_state(
                         extracted_on_current["booking_for"] = "self"
                     state.booking_for_known = True
 
-        ph = _extract_phone(content)
+        ph = _extract_phone(content, preferred_phone=(llm_preferred_phone if is_current else None))
         if ph:
             state.phone_number = ph
             state.booking_for_known = True
@@ -1933,14 +2048,14 @@ def build_hospital_memory_state(
             state.next_action = "No appointment found for this phone number. Politely inform caller and ask if they want to book a new appointment."
             state.fallback_reply = render_state_template(templates, "Appointment Not Found", phone=state.phone_number)
         elif state.intent == "cancel":
-            if is_explicit_cancel_decline:
+            if llm_action_dec == "abort_cancel" or is_explicit_cancel_decline:
                 state.intent = "book"
                 state.lookup_status = None
                 state.state_name = "Cancel Aborted"
                 state.action_code = "CANCEL_ABORTED"
                 state.next_action = "Caller decided not to cancel. Confirm appointment stays active and ask if any other help is needed."
                 state.fallback_reply = render_state_template(templates, "Cancel Aborted")
-            elif is_affirm_action:
+            elif llm_action_dec == "confirm_cancel" or is_affirm_action:
                 state.state_name = "Cancelling Appointment"
                 state.action_code = "EXECUTE_CANCEL"
                 state.booking_progress_reply = _pick_cancel_progress_reply()
@@ -1957,7 +2072,7 @@ def build_hospital_memory_state(
                 )
         else:
             # Reschedule with verified existing appointment
-            if _DECLINE_RE.match(cur):
+            if llm_action_dec == "abort_reschedule" or _DECLINE_RE.match(cur):
                 state.intent = "book"
                 state.lookup_status = None
                 state.new_appointment_date = None
@@ -1984,7 +2099,10 @@ def build_hospital_memory_state(
                 state.fallback_reply = render_state_template(
                     templates, "Ask Reschedule Date", who=who_lbl, date=spoken_old
                 )
-            elif (asked_resched_confirm and is_affirm_action and not reschedule_date_updated_on_current):
+            elif (
+                (llm_action_dec == "confirm_reschedule" or (asked_resched_confirm and is_affirm_action))
+                and not reschedule_date_updated_on_current
+            ):
                 state.state_name = "Rescheduling Appointment"
                 state.action_code = "EXECUTE_RESCHEDULE"
                 state.booking_progress_reply = _pick_reschedule_progress_reply()

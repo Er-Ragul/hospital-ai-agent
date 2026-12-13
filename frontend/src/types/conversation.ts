@@ -79,8 +79,8 @@ export interface AppSettings {
   llmTemperature: number; // 0.1 - 1.2
   executionProvider: "wasm" | "webgpu";
   ttsExecutionMode: "browser-onnx" | "backend-onnx";
-  ttsSpeakerId: number; // 0 = Female (default), 1 = Male (Ninada v5.1.2 24 kHz)
-  ttsEmotionId: number; // 0 = Fast Real-Time Mobile iSTFTNet (default), 1 = Studio HiFi-GAN v1
+  ttsSpeakerId: number; // 0 = Female (ta_F, default), 1 = Male (ta_M) — Indic Tiny TTS Tamil 24 kHz
+  ttsEmotionId: number; // 0 = Fast Real-Time (4-step ODE), 1 = Studio Quality (8-step ODE, default)
   ttsLengthScale: number; // 0.80 - 1.45 (1.00 = normal speed)
   ttsVolumeBoost: number; // 1.0 - 3.0 (1.8 = 180% default WebRTC/WebAudio boost)
   lowMemoryMode: boolean;

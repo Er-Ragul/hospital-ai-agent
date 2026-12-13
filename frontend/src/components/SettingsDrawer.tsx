@@ -245,11 +245,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 checked={settings.voicePlaybackEnabled}
                 onChange={(e) => onUpdateSettings({ voicePlaybackEnabled: e.target.checked })}
               />
-              <span>Enable Tamil / Tanglish voice playback (Ninada v5.1.2 24 kHz ONNX)</span>
+              <span>Enable Tamil / Tanglish voice playback (Indic Tiny TTS Tamil 24 kHz ONNX)</span>
             </label>
 
             <label className="setting-row">
-              <span>Ninada Voice</span>
+              <span>Indic Tiny TTS Voice</span>
               <select
                 value={settings.ttsSpeakerId}
                 onChange={(e) =>
@@ -258,13 +258,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   })
                 }
               >
-                <option value={0}>Female — Tamil &amp; Indian English (Default)</option>
-                <option value={1}>Male — Tamil &amp; Indian English</option>
+                <option value={0}>Female — Tamil &amp; Tanglish (Default)</option>
+                <option value={1}>Male — Tamil &amp; Tanglish</option>
               </select>
             </label>
 
             <label className="setting-row">
-              <span>Ninada ONNX Tier</span>
+              <span>Indic Tiny TTS Quality Tier</span>
               <select
                 value={settings.ttsEmotionId}
                 onChange={(e) =>
@@ -273,8 +273,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   })
                 }
               >
-                <option value={0}>Fast Real-Time (Mobile iSTFTNet 24 kHz — Default)</option>
-                <option value={1}>Studio Quality (HiFi-GAN v1 24 kHz — Highest Clarity)</option>
+                <option value={0}>Fast Real-Time (4-step Matcha ODE — ~16x real-time)</option>
+                <option value={1}>Studio Quality (8-step Matcha ODE — Highest Clarity, Default)</option>
               </select>
             </label>
 
@@ -354,7 +354,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </label>
 
             <label className="setting-row">
-              <span>Ninada TTS Execution Location</span>
+              <span>Indic Tiny TTS Execution Location</span>
               <select
                 value={settings.ttsExecutionMode}
                 onChange={(e) =>
@@ -363,8 +363,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   })
                 }
               >
-                <option value="backend-onnx">Local ONNX WebRTC Streaming (Default — Ninada v5.1.2 24 kHz)</option>
-                <option value="browser-onnx">Client Request Mode (Auto-delegates to Local Ninada TTS)</option>
+                <option value="backend-onnx">Local ONNX WebRTC Streaming (Default — Indic Tiny TTS 24 kHz)</option>
+                <option value="browser-onnx">Client Request Mode (Auto-delegates to Local Indic Tiny TTS)</option>
               </select>
             </label>
 
@@ -427,7 +427,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </div>
                     <div className="model-runtime">
                       {m.runtime}
-                      {m.id === "ninada_tts" && settings.ttsExecutionMode === "browser-onnx" && (
+                      {m.id === "indic_tiny_tts" && settings.ttsExecutionMode === "browser-onnx" && (
                         <span> · Browser session: {browserTtsStatus}</span>
                       )}
                     </div>

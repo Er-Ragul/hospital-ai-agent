@@ -1437,6 +1437,128 @@ def test_conversation_log_audit_regressions_all_fixes() -> None:
     assert st_unc.action_code == "UNCLEAR_DATE"
 
 
+@pytest.mark.asyncio
+async def test_gemma_semantic_intent_self_correction_negation_and_phone_correction(monkeypatch) -> None:
+    """Reproduce peer-d7400b1a88b2 & peer-9235986f818e: reschedule->cancel self-correction,
+    'reschedule வேண்டாம் confirm-அ cancel', negated wrong phone number, and Gemma JSON NLU."""
+    from pathlib import Path
+
+    ref = date(2026, 12, 12)
+    prompt_text = Path("prompts/system_prompt.txt").read_text(encoding="utf-8")
+
+    # 1. peer-d7400b1a88b2 Turn 1: mid-sentence self-correction reschedule -> sorry cancel
+    u_self_corr = (
+        "ஆஹ் actually-ஆ emperor ராகுல் நான் வந்து already ஒரு appointment போட்டிருந்தேன். "
+        "fever-க்காக but இப்ப எனக்கு அது better-ஆ fever ஆஹ் feel ஆகுது. "
+        "so என்னோட appointment-அ நான் வந்துட்டு reschedule பண்ணிக்கலாம்னு இருக்கேன், sorry ஆஹ் cancel பண்ணிக்கலாம்னு இருக்கேன்."
+    )
+    st1 = build_hospital_memory_state([], u_self_corr, system_prompt_text=prompt_text, reference_date=ref)
+    assert st1.intent == "cancel"
+    assert st1.action_code == "ASK_LOOKUP_PHONE"
+
+    # 2. peer-9235986f818e Turn 1: past-tense 'recent-ஆ reschedule-ன்னு பண்ணியிருந்தேன்' + present 'இப்ப cancel பண்ணணும்'
+    u_past_resched = (
+        "ஆஹ் என் பேரு ராகுல் நான் வந்து fever-க்காக appointment போட்டிருந்தேன் and recent-ஆ வந்து நான் "
+        "reschedule-ன்னு பண்ணியிருந்தேன். but எனக்கு வந்து இப்ப இந்த appointment-அ cancel பண்ணணும்"
+    )
+    st2 = build_hospital_memory_state([], u_past_resched, system_prompt_text=prompt_text, reference_date=ref)
+    assert st2.intent == "cancel"
+    assert st2.action_code == "ASK_LOOKUP_PHONE"
+
+    # 3. peer-9235986f818e Turn 3: negated wrong phone '1234567890 கிடையாது. sorry 1234567891.' -> MUST pick 1234567891!
+    st_ph = build_hospital_memory_state(
+        [],
+        "ஆஹ் sorry actual-ஆ நான் தான் வந்து மாத்தி number-அ சொல்லிட்டேன். அப்படின்னா 1234567890 கிடையாது. sorry 1234567891.",
+        prior_booking={"intent": "cancel", "phone_number": "1234567890", "lookup_status": "not_found", "hospital_introduced": True},
+        prior_last_assistant="சாரிங்க, 1234567890 இந்த போன் நம்பர்ல எந்த ஆக்டிவ் அப்பாயிண்ட்மென்ட்டும் இல்ல. புதுசா அப்பாயிண்ட்மென்ட் புக் பண்ணணுமா?",
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_ph.intent == "cancel"
+    assert st_ph.phone_number == "1234567891"
+    assert st_ph.action_code == "CHECK_APPOINTMENT"
+
+    # 4. peer-9235986f818e Turn 5: 'இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்.'
+    #    MUST NOT switch to reschedule or wipe phone! Must immediately EXECUTE_CANCEL!
+    found_cancel_prior = {
+        "intent": "cancel",
+        "phone_number": "1234567891",
+        "lookup_status": "found",
+        "patient_name": "ராகுள்",
+        "appointment_date": "2026-12-13",
+        "hospital_introduced": True,
+    }
+    offer_asst = (
+        "உங்க அப்பாயிண்ட்மென்ட் கிடைச்சிருச்சுங்க, பேஷன்ட் ராகுள்-க்கு டிசம்பர் 13 தேதியில இருக்கு. "
+        "கேன்சல் பண்றதுக்கு பதிலா வேற டேட்டுக்கு ரீஷெட்யூல் பண்ணிக்கலாமா, இல்ல கன்ஃபார்மா கேன்சல் பண்ணிடலாமா?"
+    )
+    st_no_resched = build_hospital_memory_state(
+        [],
+        "ஆஹ், இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்.",
+        prior_booking=found_cancel_prior,
+        prior_last_assistant=offer_asst,
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_no_resched.intent == "cancel"
+    assert st_no_resched.phone_number == "1234567891"
+    assert st_no_resched.action_code == "EXECUTE_CANCEL"
+
+    # 5. Gemma semantic intent analyzer trigger & mocked JSON integration
+    llm = LlamaCppLLMService()
+    assert llm.should_analyze_turn_with_gemma(u_self_corr) is True
+    assert llm.should_analyze_turn_with_gemma("ஆஹ், இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்.") is True
+    assert llm.should_analyze_turn_with_gemma("52") is False
+    assert llm.should_analyze_turn_with_gemma("7010623482") is False
+
+    async def fake_gemma_intent_post(self, url, *args, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "intent": "cancel",
+                                    "decision": "confirm_cancel",
+                                    "corrected_phone": "9999999999",  # Not in utterance -> must be safely ignored!
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_gemma_intent_post)
+    dec = await llm.analyze_user_turn_intent(
+        "ஆஹ், இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்.",
+        prior_booking=found_cancel_prior,
+        prior_last_assistant=offer_asst,
+    )
+    assert dec is not None
+    assert dec["intent"] == "cancel"
+    assert dec["decision"] == "confirm_cancel"
+
+    st_with_gemma = build_hospital_memory_state(
+        [],
+        "ஆஹ், இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்.",
+        prior_booking=found_cancel_prior,
+        prior_last_assistant=offer_asst,
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+        llm_decision=dec,
+    )
+    assert st_with_gemma.intent == "cancel"
+    assert st_with_gemma.action_code == "EXECUTE_CANCEL"
+    # Hallucinated 9999999999 must NEVER overwrite verified 1234567891!
+    assert st_with_gemma.phone_number == "1234567891"
+
+
+
 
 
 

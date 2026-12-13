@@ -35,17 +35,17 @@ logger = logging.getLogger(__name__)
 
 
 async def _background_startup_warmup() -> None:
-    """Preload Parakeet-Tamil-Kili STT, warm up Ninada v5.1.2 TTS kernels (Tamil + English),
+    """Preload Parakeet-Tamil-Kili STT, warm up Indic Tiny TTS Tamil ONNX kernels,
     and prefill Gemma 4 E2B's system-prompt KV-cache so Turn 1 responds immediately."""
     try:
-        # 1. Load & warm up Ninada v5.1.2 ONNX TTS (Tamil + Indian English 24 kHz)
+        # 1. Load & warm up Indic Tiny TTS Tamil (24 kHz Matcha-TTS + Vocos ONNX)
         try:
             tts = get_tts_service()
             await asyncio.to_thread(tts.load, False)
             await asyncio.to_thread(tts.synthesize_waveform, "வணக்கம்.", unload_after=False)
-            logger.info("Startup warmup: Ninada v5.1.2 ONNX TTS is hot and ready.")
+            logger.info("Startup warmup: Indic Tiny TTS Tamil ONNX is hot and ready.")
         except Exception as exc:
-            logger.warning("Startup warmup skipped Ninada TTS: %s", exc)
+            logger.warning("Startup warmup skipped Indic Tiny TTS: %s", exc)
 
         # 2. Load Parakeet-Tamil-Kili INT8 FastConformer-TDT STT
         try:
@@ -104,7 +104,7 @@ def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="Tamil Voice AI",
-        description="Local-first Tamil/Tanglish conversational voice assistant (Silero VAD + Parakeet-Tamil-Kili INT8 + Gemma 4 E2B + Ninada v5.1.2 24 kHz ONNX).",
+        description="Local-first Tamil/Tanglish conversational voice assistant (Silero VAD + Parakeet-Tamil-Kili INT8 + Gemma 4 E2B + Indic Tiny TTS Tamil 24 kHz ONNX).",
         version="2.0.0",
         lifespan=lifespan,
     )
