@@ -38,6 +38,7 @@ from app.services.conversation_memory import (
     AppointmentMemoryState,
     build_hospital_memory_state,
     format_date_for_speech,
+    format_date_phrase_for_speech,
     parse_state_templates,
     render_state_template,
 )
@@ -56,7 +57,8 @@ _THOUGHT_TAG_RE = re.compile(
 
 # Common Tamil/Tanglish sentence-opening greetings/acknowledgements that take a natural breath comma
 _TAMIL_OPENING_COMMA_RE = re.compile(
-    r"^((?:வணக்கம்|சரிங்க|கண்டிப்பா|மன்னிச்சுக்கோங்க|சாரிங்க|நன்றிங்க|ரொம்ப நன்றிங்க|ஆமாங்க|இல்லைங்க))\s+(?=[\u0B80-\u0BFFA-Za-z])"
+    r"^((?:வணக்கம்|சரிங்க|கண்டிப்பா|மன்னிச்சுக்கோங்க|சாரிங்க|நன்றிங்க|ரொம்ப நன்றிங்க|ஆமாங்க|இல்லைங்க|OK-ங்க|Sorry-ங்க|Thanks-ங்க|Hello))\s+(?=[\u0B80-\u0BFFA-Za-z])",
+    re.IGNORECASE,
 )
 
 # Tamil interrogative words / clitic endings used to ensure questions always end with '?'
@@ -884,8 +886,9 @@ class LlamaCppLLMService:
                 )
                 p_name = str(appt.get("patient_name") or mem_state.patient_name or "").strip()
                 old_date = str(appt.get("appointment_date") or mem_state.appointment_date or "").strip()
-                spoken_old = format_date_for_speech(old_date) if old_date else "முன்னாடி புக் பண்ண"
-                who_lbl = f"பேஷன்ட் {p_name}-க்கு" if p_name else "உங்களுக்கு"
+                spoken_old_at = format_date_phrase_for_speech(old_date, suffix="date-ல") if old_date else "முன்னாடி book பண்ண"
+                spoken_old_from = format_date_phrase_for_speech(old_date, suffix="date") if old_date else "முன்னாடி book பண்ண"
+                who_lbl = f"patient {p_name}-க்கு" if p_name else "உங்களுக்கு"
                 # Ignore any accidental new_appointment_date that equals the existing old_date
                 effective_new_date = (
                     mem_state.new_appointment_date
@@ -899,7 +902,7 @@ class LlamaCppLLMService:
                             "Cancelled Appointment Already Cancelled",
                             phone=phone,
                             who=who_lbl,
-                            date=spoken_old,
+                            date=spoken_old_at,
                         )
                         return res, final_msg, {
                             "lookup_status": "not_found",
@@ -913,20 +916,20 @@ class LlamaCppLLMService:
                         templates,
                         "Offer Reschedule Or Cancel",
                         who=who_lbl,
-                        date=spoken_old,
+                        date=spoken_old_at,
                     )
                     next_state = "Offer Reschedule Or Cancel"
                     next_code = "CONFIRM_CANCEL"
                 else:
                     if is_cancelled:
                         if effective_new_date:
-                            spoken_new = format_date_for_speech(effective_new_date)
+                            spoken_new = format_date_phrase_for_speech(effective_new_date, suffix="date-க்கு")
                             final_msg = render_state_template(
                                 templates,
                                 "Cancelled Appointment Confirm Reschedule",
                                 phone=phone,
                                 who=who_lbl,
-                                date=spoken_old,
+                                date=spoken_old_at,
                                 new_date=spoken_new,
                             )
                             next_code = "CONFIRM_RESCHEDULE"
@@ -937,17 +940,17 @@ class LlamaCppLLMService:
                                 "Cancelled Appointment Reschedule",
                                 phone=phone,
                                 who=who_lbl,
-                                date=spoken_old,
+                                date=spoken_old_at,
                             )
                             next_code = "ASK_RESCHEDULE_DATE"
                             next_state = "Cancelled Appointment Reschedule"
                     elif effective_new_date:
-                        spoken_new = format_date_for_speech(effective_new_date)
+                        spoken_new = format_date_phrase_for_speech(effective_new_date, suffix="date-க்கு")
                         final_msg = render_state_template(
                             templates,
                             "Confirm Reschedule",
                             who=who_lbl,
-                            date=spoken_old,
+                            date=spoken_old_from,
                             new_date=spoken_new,
                         )
                         next_code = "CONFIRM_RESCHEDULE"
@@ -957,7 +960,7 @@ class LlamaCppLLMService:
                             templates,
                             "Found Appointment Ask Reschedule Date",
                             who=who_lbl,
-                            date=spoken_old,
+                            date=spoken_old_at,
                         )
                         next_code = "ASK_RESCHEDULE_DATE"
                         next_state = "Found Appointment Ask Reschedule Date"
@@ -999,7 +1002,7 @@ class LlamaCppLLMService:
                 }
             if res.ok or res.status == "not_configured":
                 new_date = mem_state.new_appointment_date or mem_state.appointment_date or ""
-                spoken_new = format_date_for_speech(new_date)
+                spoken_new = format_date_phrase_for_speech(new_date, suffix="date-க்கு")
                 final_msg = render_state_template(
                     templates,
                     "Reschedule Confirmed",
@@ -1071,8 +1074,8 @@ class LlamaCppLLMService:
                 appt = res.appointment or {}
                 p_name = str(appt.get("patient_name") or mem_state.patient_name or "").strip()
                 dt_str = str(appt.get("appointment_date") or mem_state.appointment_date or "").strip()
-                spoken_dt = format_date_for_speech(dt_str) if dt_str else ""
-                who_lbl = f"பேஷன்ட் {p_name}-க்கு" if p_name else "உங்க"
+                spoken_dt = format_date_phrase_for_speech(dt_str, suffix="") if dt_str else ""
+                who_lbl = f"patient {p_name}-க்கு" if p_name else "உங்க"
                 final_msg = render_state_template(
                     templates,
                     "Revoke Confirmed",
@@ -1128,33 +1131,20 @@ class LlamaCppLLMService:
         prior_booking: Optional[Dict[str, Any]] = None,
         prior_last_assistant: str = "",
     ) -> bool:
-        """Decide whether Gemma 4 E2B should semantically analyze the caller's utterance before template routing.
+        """Always let Gemma 4 E2B read spoken turns before selecting a state template from system_prompt.txt.
 
-        Runs Gemma on all conversational/multi-clause utterances, self-corrections, negations,
-        or cancel/reschedule/revoke turns while keeping trivial 1-2 word pure-slot replies
-        (e.g. '52', '7010623482', 'பானு') ultra-fast.
+        Only skips single-token pure-digit inputs (e.g. '28', '7010623482') during standard booking;
+        every natural Tamil/Tanglish/English utterance goes through Gemma for semantic understanding.
         """
+        _ = prior_last_assistant
         txt = (user_text or "").strip()
         if not txt:
             return False
-        # Pure phone number or pure bare age needs zero LLM reasoning
-        if re.fullmatch(r"[\d\s+\-.,?!]+", txt):
-            return False
-        words = txt.split()
-        # Any utterance with 4+ words or intent/negation/self-correction cues gets Gemma reasoning!
-        if len(words) >= 4:
-            return True
-        if re.search(
-            r"\b(?:reschedule|resedule|residual|cancel|revoke|restore|book|sorry|but|not|no|wrong|instead|confirm|change|update|postpone)\b|"
-            r"கேன்சல்|கான்சல்|ரத்து|ரீஷெட்யூல்|ரீசெட்யூல்|ரிவோக்|வேண்டாம்|வேணாம்|கிடையாது|இல்ல|தப்பு|தப்பா|மாத்த|புக்|சாரி|ஆனா",
-            txt,
-            re.IGNORECASE,
-        ):
-            return True
         prior_intent = str((prior_booking or {}).get("intent") or "book").lower()
-        if prior_intent in ("cancel", "reschedule", "revoke") and len(words) >= 2:
-            return True
-        return False
+        # Pure bare digits during normal booking (e.g. '28' or '7010623482') need no NLU reasoning
+        if prior_intent == "book" and re.fullmatch(r"[\d\s+\-.,?!]+", txt):
+            return False
+        return True
 
     async def analyze_user_turn_intent(
         self,
@@ -1162,27 +1152,31 @@ class LlamaCppLLMService:
         *,
         prior_booking: Optional[Dict[str, Any]] = None,
         prior_last_assistant: str = "",
-        timeout_seconds: float = 5.0,
+        system_prompt_text: Optional[str] = None,
+        timeout_seconds: float = 8.0,
     ) -> Optional[Dict[str, Any]]:
-        """Use local Gemma 4 E2B to reason over the full Tamil/Tanglish/English utterance and return a
-        strict JSON intent & decision object.
-
-        Handles mid-sentence self-corrections ('reschedule பண்ணிக்கலாம், sorry cancel பண்ணிக்கலாம்'),
-        negations ('reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்'), past-vs-present mentions
-        ('recent-ஆ reschedule பண்ணியிருந்தேன், இப்ப cancel பண்ணணும்'), and phone corrections
-        ('1234567890 கிடையாது, sorry 1234567891').
+        """Use local Gemma 4 E2B (with enable_thinking=False + KV prompt caching) to carefully read the
+        caller's full utterance and decide intent, booking_for, corrections, extracted slots, and the
+        matching `State:` from `prompts/system_prompt.txt` (~200-450 ms).
         """
         txt = (user_text or "").strip()
         if not txt:
             return None
 
         pb = prior_booking or {}
+        sp_text = system_prompt_text if system_prompt_text is not None else self.prompt_manager.get_system_prompt()
+        available_states = list(parse_state_templates(sp_text).keys())
         ctx_summary = json.dumps(
             {
                 "current_intent": pb.get("intent") or "book",
-                "lookup_status": pb.get("lookup_status"),
-                "phone_number": pb.get("phone_number"),
+                "booking_for": pb.get("booking_for") or "self",
+                "is_third_party": bool(pb.get("is_third_party")),
+                "patient_name": pb.get("patient_name"),
+                "patient_age": pb.get("patient_age"),
+                "health_issue": pb.get("health_issue"),
                 "appointment_date": pb.get("appointment_date"),
+                "phone_number": pb.get("phone_number"),
+                "lookup_status": pb.get("lookup_status"),
                 "verified": bool(pb.get("verified")),
                 "confirmed": bool(pb.get("confirmed")),
                 "last_assistant": (prior_last_assistant or "")[:220],
@@ -1191,23 +1185,41 @@ class LlamaCppLLMService:
         )
 
         system_prompt = (
-            "You are a precise Tamil/Tanglish/English hospital appointment NLU classifier. "
-            "Read the ENTIRE caller utterance carefully before deciding. Follow these strict rules:\n"
-            "1. SELF-CORRECTION: If the caller starts with one intent and corrects themselves (e.g. 'sorry', 'இல்ல', 'but', 'அது இல்ல'), "
-            "ONLY select their FINAL intended action.\n"
-            "   Example: 'reschedule பண்ணிக்கலாம்னு இருக்கேன், sorry cancel பண்ணிக்கலாம்' -> intent='cancel'.\n"
-            "2. NEGATION: NEVER pick an option followed by வேண்டாம் / வேணாம் / கிடையாது / இல்ல / no / not / don't.\n"
-            "   Example: 'இல்ல எனக்கு reschedule வேண்டாம் confirm-அ cancel பண்ணிடலாம்' -> intent='cancel', decision='confirm_cancel'.\n"
-            "3. PAST TENSE vs PRESENT REQUEST: Ignore past history like 'ஏற்கனவே book பண்ணிருந்தேன்' or 'recent-ஆ reschedule பண்ணியிருந்தேன்'; "
-            "pick ONLY what the caller wants to do NOW.\n"
-            "4. PHONE CORRECTION: If the caller says one phone number is wrong ('கிடையாது', 'தப்பு', 'sorry') and gives another 10-digit number, "
-            "put ONLY the final valid 10-digit number in 'corrected_phone'. Otherwise null.\n"
-            "5. Respond ONLY with a compact valid JSON object with keys:\n"
+            "You are a fast, precise Tamil/Tanglish/English hospital reception NLU router. "
+            "Carefully read CONTEXT and the ENTIRE CALLER UTTERANCE before deciding. Follow these strict rules:\n"
+            "1. SELF vs THIRD-PARTY: Distinguish who the appointment is for.\n"
+            "   - If the caller says 'அம்மா,' at the start followed by 'எனக்கு ... என்னுடைய பேரு ...', "
+            "'அம்மா,' is an STT typo for 'ஆமா,' (yes) -> booking_for='self'.\n"
+            "   - If CONTEXT has is_third_party=true and the caller corrects it ('அவங்களுக்கு இல்லை எனக்கு', "
+            "'appointment எனக்குன்னு சொன்னேன்', 'for me not them') -> booking_for='self', corrected_booking_for=true, decision='correction'.\n"
+            "2. SELF-CORRECTION & NEGATION: If the caller changes their mind mid-sentence ('sorry', 'இல்ல', 'but') "
+            "or negates an option ('வேண்டாம்', 'வேணாம்', 'கிடையாது', 'இல்ல', 'not'), pick ONLY their FINAL non-negated intent.\n"
+            "   - Example: 'reschedule வேண்டாம் confirm-ஆ cancel பண்ணிடலாம்' -> intent='cancel', decision='confirm_cancel'.\n"
+            "3. PAST vs PRESENT: Ignore past history ('ஏற்கனவே book பண்ணிருந்தேன்', 'recent-ஆ reschedule பண்ணியிருந்தேன்'); "
+            "pick ONLY what the caller wants NOW.\n"
+            "4. CLEAN SLOTS: Extract patient_name ONLY if the caller explicitly gives a person's name. "
+            "Extract health_issue ONLY if the caller states a genuine medical symptom/reason — NEVER put a person's name into health_issue. "
+            "If the caller corrects a wrong phone number ('கிடையாது', 'தப்பு', 'sorry'), put ONLY the final 10-digit number in corrected_phone.\n"
+            "5. STATE SELECTION: Pick 'selected_state' from AVAILABLE_STATES if the caller is asking a direct question "
+            "(Audio Check, Hospital Timings, Medicine Query, Emergency, Goodbye, Correction, Cancel Aborted, Reschedule Aborted, Booking Query, Greeting) "
+            "or use 'auto' for normal slot-collection/tool progression.\n"
+            "6. Respond ONLY with a compact valid JSON object:\n"
             '{"intent":"book|reschedule|cancel|revoke|keep",'
-            '"decision":"confirm_cancel|switch_to_reschedule|abort_cancel|confirm_reschedule|abort_reschedule|confirm_booking|book_new|decline_booking|provide_info|correction|goodbye|keep",'
+            '"booking_for":"self|mother|father|brother|sister|son|daughter|wife|husband|child|friend|patient|keep",'
+            '"corrected_booking_for":false,'
+            '"decision":"confirm_cancel|switch_to_reschedule|abort_cancel|confirm_reschedule|abort_reschedule|confirm_booking|book_new|decline_booking|provide_info|correction|audio_check|hospital_timings|medicine_query|emergency|goodbye|keep",'
+            '"selected_state":"auto",'
+            '"patient_name":null,'
+            '"health_issue":null,'
             '"corrected_phone":null}'
         )
-        user_prompt = f"CONTEXT: {ctx_summary}\nCALLER UTTERANCE: {txt}\nReturn JSON only."
+        states_csv = ", ".join(available_states)
+        user_prompt = (
+            f"AVAILABLE_STATES: {states_csv}\n"
+            f"CONTEXT: {ctx_summary}\n"
+            f"CALLER UTTERANCE: {txt}\n"
+            "Return JSON only."
+        )
 
         payload: Dict[str, Any] = {
             "model": self.settings.llama_cpp_model,
@@ -1216,10 +1228,13 @@ class LlamaCppLLMService:
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
+            "cache_prompt": True,
             "temperature": 0.0,
             "top_p": 0.9,
-            "max_tokens": 96,
+            "max_tokens": 160,
             "response_format": {"type": "json_object"},
+            # CRITICAL: disable Gemma 4 chain-of-thought so JSON returns in ~200-450 ms instead of timing out!
+            "chat_template_kwargs": {"enable_thinking": False},
         }
 
         t0 = time.perf_counter()
@@ -1243,6 +1258,10 @@ class LlamaCppLLMService:
             return None
 
         valid_intents = {"book", "reschedule", "cancel", "revoke", "keep"}
+        valid_booking_for = {
+            "self", "mother", "father", "brother", "sister",
+            "son", "daughter", "wife", "husband", "child", "friend", "patient", "keep",
+        }
         valid_decisions = {
             "confirm_cancel",
             "switch_to_reschedule",
@@ -1254,15 +1273,38 @@ class LlamaCppLLMService:
             "decline_booking",
             "provide_info",
             "correction",
+            "audio_check",
+            "hospital_timings",
+            "medicine_query",
+            "emergency",
             "goodbye",
             "keep",
         }
         intent_val = str(parsed.get("intent") or "keep").strip().lower()
         if intent_val not in valid_intents:
             intent_val = "keep"
+        bf_val = str(parsed.get("booking_for") or "keep").strip().lower()
+        if bf_val not in valid_booking_for:
+            bf_val = "keep"
+        corrected_bf = bool(parsed.get("corrected_booking_for"))
         decision_val = str(parsed.get("decision") or "keep").strip().lower()
         if decision_val not in valid_decisions:
             decision_val = "keep"
+
+        state_map = {s.lower(): s for s in available_states}
+        raw_state = str(parsed.get("selected_state") or "auto").strip()
+        selected_state = state_map.get(raw_state.lower(), "auto") if raw_state.lower() != "auto" else "auto"
+
+        raw_name = parsed.get("patient_name")
+        p_name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        if p_name and p_name.lower() in ("null", "none", "unknown", "missing"):
+            p_name = None
+
+        raw_issue = parsed.get("health_issue")
+        h_issue = str(raw_issue).strip() if isinstance(raw_issue, str) and raw_issue.strip() else None
+        if h_issue and h_issue.lower() in ("null", "none", "unknown", "missing"):
+            h_issue = None
+
         raw_phone = parsed.get("corrected_phone")
         phone_digits = re.sub(r"\D", "", str(raw_phone)) if raw_phone else ""
         if len(phone_digits) != 10:
@@ -1271,11 +1313,16 @@ class LlamaCppLLMService:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         result: Dict[str, Any] = {
             "intent": intent_val,
+            "booking_for": bf_val,
+            "corrected_booking_for": corrected_bf,
             "decision": decision_val,
+            "selected_state": selected_state,
+            "patient_name": p_name,
+            "health_issue": h_issue,
             "corrected_phone": phone_digits or None,
             "latency_ms": elapsed_ms,
         }
-        logger.info("Gemma semantic intent decision (%sms): %s", elapsed_ms, result)
+        logger.info("Gemma semantic turn decision (%sms): %s", elapsed_ms, result)
         return result
 
 

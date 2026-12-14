@@ -1155,9 +1155,11 @@ class WebRTCPeerSession:
                             user_text,
                             prior_booking=session_rec["booking"],
                             prior_last_assistant=session_rec.get("last_assistant_text", ""),
+                            system_prompt_text=llm.prompt_manager.get_system_prompt(),
                         )
                     if llm_decision is not None:
                         metrics["llm_intent_ms"] = llm_decision.get("latency_ms", 0.0)
+                        metrics["gemma_selected_state"] = llm_decision.get("selected_state", "auto")
                     if cancel_event.is_set():
                         return
 

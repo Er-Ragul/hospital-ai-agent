@@ -52,7 +52,7 @@ def test_extract_appointment_date_tamil_tanglish_and_english() -> None:
     # Noise sentence with 'today' when asking for Name must NOT hijack appointment date
     assert _extract_appointment_date("what is this noise here today", "உங்க name என்னங்க?", reference_date=ref) is None
 
-    assert format_date_for_speech("2026-12-15") == "டிசம்பர் 15"
+    assert format_date_for_speech("2026-12-15") == "December 15"
 
 
 def test_parse_gemma_tool_call_openai_and_raw_gemma4_format() -> None:
@@ -520,8 +520,8 @@ async def test_cancel_and_reschedule_phone_validation_flows_with_mock_n8n_mongod
         res_nf, msg_nf, upd_nf = await llm.run_appointment_tool_action(st2, session_id=sid1, user_text="9876543210")
         assert res_nf.status == "not_found"
         assert res_nf.found is False
-        assert "அப்பாயிண்ட்மென்ட்" in msg_nf and ("இல்ல" in msg_nf or "கிடைக்கல" in msg_nf)
-        assert "புதுசா அப்பாயிண்ட்மென்ட் புக்" in msg_nf
+        assert ("appointment" in msg_nf.lower() or "அப்பாயிண்ட்மென்ட்" in msg_nf) and ("இல்ல" in msg_nf or "கிடைக்கல" in msg_nf)
+        assert "புதுசா appointment book" in msg_nf or "புதுசா அப்பாயிண்ட்மென்ட் புக்" in msg_nf
         next_code = upd_nf.pop("action_code_next")
         store.save_assistant_turn(sid1, assistant_text=msg_nf, action_code=next_code, booking_updates=upd_nf)
 
@@ -547,7 +547,7 @@ async def test_cancel_and_reschedule_phone_validation_flows_with_mock_n8n_mongod
         store.save_user_turn(sid2, user_text="7010623482", booking_updates=r2.to_booking_dict(), extracted_fields=r2.extracted_fields, action_code=r2.action_code)
         res_f, msg_f, upd_f = await llm.run_appointment_tool_action(r2, session_id=sid2, user_text="7010623482")
         assert res_f.ok is True and res_f.found is True
-        assert "V. பானு" in msg_f and "டிசம்பர் 15" in msg_f
+        assert "V. பானு" in msg_f and "December 15" in msg_f
         next_c = upd_f.pop("action_code_next")
         store.save_assistant_turn(sid2, assistant_text=msg_f, action_code=next_c, booking_updates=upd_f)
 
@@ -579,8 +579,8 @@ async def test_cancel_and_reschedule_phone_validation_flows_with_mock_n8n_mongod
         store.save_user_turn(sid3, user_text="7010623482 cancel", booking_updates=c1.to_booking_dict(), extracted_fields=c1.extracted_fields, action_code=c1.action_code)
         res_cf, msg_cf, upd_cf = await llm.run_appointment_tool_action(c1, session_id=sid3, user_text="7010623482 cancel")
         assert res_cf.ok is True and res_cf.found is True
-        # Must ask whether user prefers to reschedule instead of cancelling (in natural Tamil-script Tanglish)!
-        assert ("ரீஷெட்யூல்" in msg_cf or "வேற தேதிக்கு" in msg_cf) and "கேன்சல் பண்ணிடலாமா" in msg_cf
+        # Must ask whether user prefers to reschedule instead of cancelling (in casual Tanglish)!
+        assert ("reschedule" in msg_cf.lower() or "வேற date-க்கு" in msg_cf) and "cancel பண்ணிடலாமா" in msg_cf.lower()
         next_cc = upd_cf.pop("action_code_next")
         store.save_assistant_turn(sid3, assistant_text=msg_cf, action_code=next_cc, booking_updates=upd_cf)
 
@@ -604,7 +604,7 @@ async def test_cancel_and_reschedule_phone_validation_flows_with_mock_n8n_mongod
         store.save_user_turn(sid3, user_text="இல்ல cancel பண்ணிடுங்க", booking_updates=c2.to_booking_dict(), extracted_fields=c2.extracted_fields, action_code=c2.action_code)
         res_cx, msg_cx, upd_cx = await llm.run_appointment_tool_action(c2, session_id=sid3, user_text="இல்ல cancel பண்ணிடுங்க")
         assert res_cx.ok is True
-        assert "கேன்சல்" in msg_cx
+        assert "cancel" in msg_cx.lower() or "கேன்சல்" in msg_cx
         assert db[0]["status"] == "cancelled"
         next_cx = upd_cx.pop("action_code_next")
         store.save_assistant_turn(sid3, assistant_text=msg_cx, action_code=next_cx, booking_updates=upd_cx)
@@ -623,7 +623,7 @@ async def test_cancel_and_reschedule_phone_validation_flows_with_mock_n8n_mongod
         assert rv1.phone_number == "7010623482"
         res_rv, msg_rv, _ = await llm.run_appointment_tool_action(rv1, session_id=sid3, user_text="revoke cancellation")
         assert res_rv.ok is True
-        assert "ரிவோக்" in msg_rv
+        assert "revoke" in msg_rv.lower() or "ரிவோக்" in msg_rv
         assert db[0]["status"] == "booked"
     finally:
         server.shutdown()
@@ -759,7 +759,7 @@ def test_reschedule_spoken_tamil_ordinal_relative_dates_stt_typos_and_guardrail(
         st_switch,
     )
     assert reason == "missed_reschedule_date"
-    assert "எந்த புது தேதிக்கு" in fixed or "எந்த டேட்டுக்கு" in fixed
+    assert "எந்த new date" in fixed or "எந்த date-க்கு" in fixed or "எந்த புது தேதிக்கு" in fixed or "எந்த டேட்டுக்கு" in fixed
 
     # 4. Once caller says 'பதினாளாந்தேதி december.', state advances to CONFIRM_RESCHEDULE (not stuck in ASK_RESCHEDULE_DATE!)
     st_date = build_hospital_memory_state(
@@ -900,7 +900,7 @@ async def test_reschedule_finds_cancelled_appointment_and_restores_on_reschedule
         store.save_user_turn(sid, user_text="7010623482", booking_updates=st2.to_booking_dict(), extracted_fields=st2.extracted_fields, action_code=st2.action_code)
         res_ck, msg_ck, upd_ck = await llm.run_appointment_tool_action(st2, session_id=sid, user_text="7010623482")
         assert res_ck.ok is True and res_ck.found is True
-        assert "கேன்சல் ஆயிருக்குங்க" in msg_ck and ("ரீஸ்டோர்" in msg_ck or "ஆக்டிவ்" in msg_ck)
+        assert ("cancel ஆயிருக்குங்க" in msg_ck or "கேன்சல் ஆயிருக்குங்க" in msg_ck) and ("restore" in msg_ck.lower() or "active" in msg_ck.lower() or "ரீஸ்டோர்" in msg_ck or "ஆக்டிவ்" in msg_ck)
         next_c = upd_ck.pop("action_code_next")
         store.save_assistant_turn(sid, assistant_text=msg_ck, action_code=next_c, booking_updates=upd_ck)
 
@@ -975,7 +975,7 @@ async def test_webrtc_start_greeting_greets_and_marks_hospital_introduced() -> N
         turn_done = next((e for e in events if e.get("type") == "turn_complete"), None)
         assert llm_done is not None
         assert llm_done.get("is_greeting") is True
-        assert "வணக்கம்" in llm_done["text"] or "ஹலோ" in llm_done["text"]
+        assert "வணக்கம்" in llm_done["text"] or "Hello" in llm_done["text"] or "ஹலோ" in llm_done["text"]
         assert len(tts_chunks) >= 1
         assert turn_done is not None
         assert turn_done.get("is_greeting") is True
@@ -991,11 +991,12 @@ async def test_webrtc_start_greeting_greets_and_marks_hospital_introduced() -> N
         await pc.close()
 
 
-def test_all_system_prompt_state_templates_are_pure_tamil_script_tanglish() -> None:
-    """Verify every State template in prompts/system_prompt.txt uses Tamil-script Tanglish with zero raw Latin words."""
+def test_all_system_prompt_state_templates_are_casual_tanglish_with_english_words() -> None:
+    """Verify every State template in prompts/system_prompt.txt uses natural casual Tanglish with direct English words."""
     import re
     from pathlib import Path
     from app.services.conversation_memory import (
+        format_date_phrase_for_speech,
         format_issue_for_speech,
         parse_state_templates,
         render_state_template,
@@ -1017,6 +1018,7 @@ def test_all_system_prompt_state_templates_are_pure_tamil_script_tanglish() -> N
         "Unclear Age",
         "Unclear Health Issue",
         "Unclear Date",
+        "Date Accepted Today",
         "Date Accepted",
         "Invalid Past Date",
         "Invalid Future Date",
@@ -1050,24 +1052,38 @@ def test_all_system_prompt_state_templates_are_pure_tamil_script_tanglish() -> N
     for st_name in required_states:
         assert st_name in templates and len(templates[st_name]) >= 1, f"Missing State: {st_name}"
 
+    # Verify zero foreign scripts (e.g. Hindi/Devanagari) and direct English Tanglish words in templates
     for st_name, variants in templates.items():
         for tmpl in variants:
-            stripped = re.sub(r"\{[a-z_]+\}", "", tmpl)
-            latin_words = re.findall(r"[A-Za-z]+", stripped)
-            assert not latin_words, f"Raw Latin words {latin_words} found in State '{st_name}': {tmpl}"
+            assert not re.search(r"[\u0900-\u0B7F]", tmpl), f"Foreign script leak in State '{st_name}': {tmpl}"
+            assert any("\u0B80" <= ch <= "\u0BFF" for ch in tmpl), f"Missing Tamil script in State '{st_name}': {tmpl}"
 
-    # Verify the exact user-reported cancel lookup reply renders purely in smooth Tamil-script Tanglish
+    all_tmpl_text = "\n".join(line for lines in templates.values() for line in lines)
+    for expected_en in ("appointment", "phone number", "reschedule", "cancel", "doctor", "patient", "available"):
+        assert expected_en in all_tmpl_text.lower(), f"Expected direct English word {expected_en!r} in system_prompt.txt"
+    # Verify legacy Tamil-script Tanglish spellings were converted to direct English words
+    for legacy_ta in ("அப்பாயிண்ட்மென்ட்", "ரீஷெட்யூல்", "கேன்சல்", "அவைலபிளா", "ஹாஸ்பிடல்", "போன் நம்பர்"):
+        assert legacy_ta not in all_tmpl_text, f"Legacy Tamil-script Tanglish word {legacy_ta!r} still in templates!"
+
+    # Verify cancel lookup reply renders cleanly in casual Tanglish (with 'இன்னிக்கி' for today, 'December 15 date-ல' for future)
     checking = render_state_template(templates, "Checking Appointment")
-    offer = render_state_template(
+    offer_future = render_state_template(
         templates,
         "Offer Reschedule Or Cancel",
-        who="பேஷன்ட் ராகுல்-க்கு",
-        date=format_date_for_speech("2026-12-12"),
+        who="patient ராகுல்-க்கு",
+        date=format_date_phrase_for_speech("2026-12-15", reference_date=date(2026, 12, 14), suffix="date-ல"),
     )
-    combined = f"{checking} {offer}"
+    combined = f"{checking} {offer_future}"
     assert "ராகுல்" in combined
-    assert "டிசம்பர் 12" in combined
-    assert not re.findall(r"[A-Za-z]+", combined)
+    assert "December 15 date-ல" in combined
+    assert ("reschedule" in combined.lower() or "மாத்திக்கலாமா" in combined) and "cancel" in combined.lower()
+    offer_today = render_state_template(
+        templates,
+        "Offer Reschedule Or Cancel",
+        who="patient ராகுல்-க்கு",
+        date=format_date_phrase_for_speech("2026-12-14", reference_date=date(2026, 12, 14), suffix="date-ல"),
+    )
+    assert "இன்னிக்கி" in offer_today and "December 14" not in offer_today
     assert format_issue_for_speech("tooth pain") == "பல் வலி"
     assert format_issue_for_speech("fever") == "காய்ச்சல்"
 
@@ -1121,25 +1137,39 @@ def test_date_validation_enforces_today_through_two_days_future_for_booking_and_
     assert st_past.appointment_date is None
     assert st_past.action_code == "INVALID_DATE_PAST"
     assert st_past.state_name == "Invalid Past Date"
-    assert "டிசம்பர் 12" in st_past.fallback_reply and "டிசம்பர் 14" in st_past.fallback_reply
-    assert not re.findall(r"[A-Za-z]+", st_past.fallback_reply)
+    assert "December 12" in st_past.fallback_reply and "December 14" in st_past.fallback_reply
 
     # 4. Booking flow: reject future date > 2 days politely without storing it
     st_far = build_hospital_memory_state(
         [],
         "டிசம்பர் 18",
         prior_booking=booking_prior,
-        prior_last_assistant="சரிங்க, எந்த டேட்டுக்கு அப்பாயிண்ட்மென்ட் புக் பண்ணணும்?",
+        prior_last_assistant="சரிங்க, எந்த date-க்கு appointment book பண்ணணும்?",
         system_prompt_text=prompt_text,
         reference_date=ref,
     )
     assert st_far.appointment_date is None
     assert st_far.action_code == "INVALID_DATE_TOO_FAR"
     assert st_far.state_name == "Invalid Future Date"
-    assert "டிசம்பர் 12" in st_far.fallback_reply and "டிசம்பர் 14" in st_far.fallback_reply
-    assert not re.findall(r"[A-Za-z]+", st_far.fallback_reply)
+    assert "December 12" in st_far.fallback_reply and "December 14" in st_far.fallback_reply
 
-    # 5. Booking flow: accept valid date within 2 days, politely acknowledge via Date Accepted, and ask phone!
+    # 5a. Booking flow: when caller says TODAY's calendar date (e.g. 'டிசம்பர் 14' when today is Dec 14),
+    # AI must respond naturally with 'இன்னிக்கி appointment available-ஆ இருக்கு' instead of repeating 'December 14'!
+    st_today = build_hospital_memory_state(
+        [],
+        "டிசம்பர் 14",
+        prior_booking=booking_prior,
+        prior_last_assistant="சரிங்க, எந்த date-க்கு appointment book பண்ணணும்?",
+        system_prompt_text=prompt_text,
+        reference_date=date(2026, 12, 14),
+    )
+    assert st_today.appointment_date == "2026-12-14"
+    assert st_today.action_code == "ASK_PHONE"
+    assert "இன்னிக்கி appointment available-ஆ இருக்கு" in st_today.fallback_reply
+    assert "December 14" not in st_today.fallback_reply
+    assert "phone number" in st_today.fallback_reply.lower()
+
+    # 5b. Booking flow: accept valid future date within 2 days, acknowledge via Date Accepted, and ask phone!
     st_ok = build_hospital_memory_state(
         [],
         "நாளை மறுநாள்",
@@ -1150,9 +1180,8 @@ def test_date_validation_enforces_today_through_two_days_future_for_booking_and_
     )
     assert st_ok.appointment_date == "2026-12-14"
     assert st_ok.action_code == "ASK_PHONE"
-    assert "டிசம்பர் 14" in st_ok.fallback_reply
-    assert "போன் நம்பர்" in st_ok.fallback_reply
-    assert not re.findall(r"[A-Za-z]+", st_ok.fallback_reply)
+    assert "December 14" in st_ok.fallback_reply
+    assert "phone number" in st_ok.fallback_reply.lower()
 
     # 6. Reschedule flow: reject > 2 days and past dates, then accept valid 2-day date
     resched_prior = {
@@ -1197,7 +1226,7 @@ def test_date_validation_enforces_today_through_two_days_future_for_booking_and_
     )
     assert rs_ok.new_appointment_date == "2026-12-14"
     assert rs_ok.action_code == "CONFIRM_RESCHEDULE"
-    assert "டிசம்பர் 14" in rs_ok.fallback_reply
+    assert "December 14" in rs_ok.fallback_reply
 
 
 @pytest.mark.asyncio
@@ -1556,6 +1585,148 @@ async def test_gemma_semantic_intent_self_correction_negation_and_phone_correcti
     assert st_with_gemma.action_code == "EXECUTE_CANCEL"
     # Hallucinated 9999999999 must NEVER overwrite verified 1234567891!
     assert st_with_gemma.phone_number == "1234567891"
+
+
+@pytest.mark.asyncio
+async def test_continuous_conversation_gemma_turn_routing_and_session_log_regressions(monkeypatch) -> None:
+    """Reproduce exact bugs from peer-738bf33eeb2b.json and peer-53edb5cafec4.json + verify Gemma runs on every spoken turn."""
+    from pathlib import Path
+
+    prompt_text = Path("prompts/system_prompt.txt").read_text(encoding="utf-8")
+    ref = date(2026, 12, 14)
+
+    # 1. peer-738bf33eeb2b Turn 1: STT heard "ஆமா," as "அம்மா," before "எனக்கு ... என்னுடைய பேரு ராகுல்." -> self, NOT mother!
+    st_t1 = build_hospital_memory_state(
+        [],
+        "அம்மா, எனக்கு அப்பறம் புக் பண்ணும், என்னுடைய பேரு ராகுல்.",
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_t1.booking_for == "self"
+    assert st_t1.is_third_party is False
+    assert st_t1.patient_name == "ராகுல்"
+
+    # 2. peer-738bf33eeb2b Turn 4 & 5: Even if prior state wrongly had booking_for="அம்மா",
+    #    saying "அவங்களுக்கு இல்லை எனக்கு" or "appointment எனக்குன்னு சொன்னேன்." MUST flip back to self
+    #    and acknowledge the correction instead of blindly repeating Unclear Date!
+    wrong_third_party_prior = {
+        "intent": "book",
+        "booking_for": "அம்மா",
+        "booking_for_known": True,
+        "is_third_party": True,
+        "patient_name": "ராகுல்",
+        "patient_age": "28",
+        "health_issue": "fever",
+        "hospital_introduced": True,
+    }
+    prev_ask_date_tp = "OK-ங்க, அவங்களுக்கு என்னைக்கு date book பண்ணணும்னு சொல்றீங்களா?"
+
+    st_fix1 = build_hospital_memory_state(
+        [],
+        "அவங்களுக்கு இல்லை எனக்கு",
+        prior_booking=wrong_third_party_prior,
+        prior_last_assistant=prev_ask_date_tp,
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_fix1.booking_for == "self"
+    assert st_fix1.is_third_party is False
+    assert st_fix1.action_code == "ASK_DATE"
+    assert st_fix1.state_name != "Unclear Date"
+    assert "உங்களுக்கு தான்" in st_fix1.fallback_reply
+    assert "அவங்களுக்கு" not in st_fix1.fallback_reply
+
+    st_fix2 = build_hospital_memory_state(
+        [],
+        "appointment எனக்குன்னு சொன்னேன்.",
+        prior_booking=wrong_third_party_prior,
+        prior_last_assistant=prev_ask_date_tp,
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_fix2.booking_for == "self"
+    assert st_fix2.is_third_party is False
+    assert st_fix2.action_code == "ASK_DATE"
+    assert st_fix2.state_name != "Unclear Date"
+
+    # 3. peer-53edb5cafec4 Turn 1: "ஆஹ், என் பேரு ராபல் எனக்கு ஒரு appointment வேணும்."
+    #    Name ending in 'பல்' ('ராபல்') must NEVER falsely match 'பல்' (tooth) symptom!
+    st_rabal = build_hospital_memory_state(
+        [],
+        "ஆஹ், என் பேரு ராபல் எனக்கு ஒரு appointment வேணும்.",
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+    )
+    assert st_rabal.patient_name == "ராபல்"
+    assert st_rabal.consultation_reason is None
+    assert st_rabal.action_code in ("DIRECT_GREETING", "ASK_AGE")
+    assert "age" in st_rabal.fallback_reply.lower()
+
+    # 4. Gemma turn analyzer must run on EVERY spoken turn (including short 2-3 word replies!)
+    #    and send enable_thinking=False + cache_prompt=True + AVAILABLE_STATES from system_prompt.txt!
+    assert LlamaCppLLMService.should_analyze_turn_with_gemma("appointment எனக்குன்னு சொன்னேன்.") is True
+    assert LlamaCppLLMService.should_analyze_turn_with_gemma("அவங்களுக்கு இல்லை எனக்கு") is True
+    assert LlamaCppLLMService.should_analyze_turn_with_gemma("28") is False
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    async def fake_gemma_turn_post(self, url, *args, **kwargs):
+        captured_payloads.append(kwargs.get("json") or {})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "intent": "book",
+                                    "booking_for": "self",
+                                    "corrected_booking_for": True,
+                                    "decision": "correction",
+                                    "selected_state": "auto",
+                                    "patient_name": None,
+                                    "health_issue": None,
+                                    "corrected_phone": None,
+                                }
+                            ),
+                        }
+                    }
+                ]
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_gemma_turn_post)
+    llm = LlamaCppLLMService()
+    dec = await llm.analyze_user_turn_intent(
+        "அவங்களுக்கு இல்லை எனக்கு",
+        prior_booking=wrong_third_party_prior,
+        prior_last_assistant=prev_ask_date_tp,
+        system_prompt_text=prompt_text,
+    )
+    assert dec is not None
+    assert dec["booking_for"] == "self"
+    assert dec["corrected_booking_for"] is True
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_payloads[0]["cache_prompt"] is True
+    assert "AVAILABLE_STATES:" in captured_payloads[0]["messages"][1]["content"]
+    assert "Date Accepted Today" in captured_payloads[0]["messages"][1]["content"]
+
+    # 5. Gemma explicit selected_state from system_prompt.txt (e.g. Hospital Timings) is honored cleanly!
+    st_timings = build_hospital_memory_state(
+        [],
+        "எத்தனை மணி வரைக்கும் இருப்பீங்க?",
+        prior_booking=wrong_third_party_prior,
+        prior_last_assistant=prev_ask_date_tp,
+        system_prompt_text=prompt_text,
+        reference_date=ref,
+        llm_decision={"intent": "keep", "booking_for": "keep", "decision": "hospital_timings", "selected_state": "Hospital Timings"},
+    )
+    assert st_timings.state_name == "Hospital Timings"
+    assert st_timings.action_code == "TIMINGS"
+
 
 
 

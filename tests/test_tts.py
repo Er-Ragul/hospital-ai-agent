@@ -67,7 +67,7 @@ def test_indic_tiny_tts_pronounces_numbers_in_english_and_english_words() -> Non
     assert "ராகுல்" in norm1 and "ஹாஸ்பிடல்" in norm1
     # Numbers are pronounced in English by default!
     assert "நைன் எய்ட் செவன் சிக்ஸ் ஃபைவ், ஃபோர் த்ரீ டூ ஒன் ஜீரோ" in norm2
-    assert "கரெக்ட்" in norm2
+    assert "கரெக்டா" in norm2
     assert tts.normalize_clause("... ?!") == ""
 
     # Pure English sentences also transliterate cleanly into Indic Tiny TTS Tamil phonetics
@@ -178,23 +178,42 @@ def test_tts_pronounces_all_numeric_formats_in_english_including_attached_and_ph
     assert not any(ch.isdigit() for ch in n3)
 
 
-def test_tts_curated_english_overrides_and_tanglish_suffix_detachment() -> None:
+def test_tts_curated_english_overrides_and_tamil_sandhi_suffix_fusion() -> None:
     tts = IndicTinyTamilTTSService()
 
-    # Curated overrides fix words where rule transliteration stumbles (reschedule, revoke, stomach, Friday)
+    # Curated overrides + Tamil sandhi (புணர்ச்சி) suffix fusion:
+    # 'update-க்கு' -> 'அப்டேட்டுக்கு', 'available-ஆ' -> 'அவைலபிளா', 'slow-ஆ' -> 'ஸ்லோவா', 'date-க்கு' -> 'டேட்டுக்கு'
+    norm_a = tts.normalize_clause("சரிங்க, appointment update-க்கு உங்க 10 digit phone number சொல்றீங்களா?")
+    assert "அப்பாயின்ட்மெண்ட் அப்டேட்டுக்கு" in norm_a
+    assert "டென் டிஜிட் ஃபோன் நம்பர்" in norm_a
+
     norm_b = tts.normalize_clause(
         "Cancel பண்றதுக்கு பதிலா Friday date-க்கு reschedule பண்ணிக்கலாமா?"
     )
     assert "கேன்சல்" in norm_b
     assert "ஃப்ரைடே" in norm_b
-    assert "டேட் க்கு" in norm_b
+    assert "டேட்டுக்கு" in norm_b
     assert "ரீஷெட்யூல்" in norm_b
 
-    norm_c = tts.normalize_clause("உங்க cancellation revoke ஆயிடுச்சு, available-ஆ இருக்கு, stomach pain.")
+    norm_c = tts.normalize_clause(
+        "Sorry-ங்க, உங்க cancellation revoke ஆயிடுச்சு, available-ஆ இருக்கு, slow-ஆ 10 digits-உம் சொல்லுங்க, stomach pain."
+    )
+    assert "ஸாரிங்க" in norm_c
     assert "கேன்சலேஷன்" in norm_c
     assert "ரிவோக்" in norm_c
-    assert "அவைலபிள் ஆ" in norm_c
+    assert "அவைலபிளா" in norm_c
+    assert "ஸ்லோவா" in norm_c
+    assert "டென் டிஜிட்ஸும்" in norm_c
     assert "ஸ்டமக்" in norm_c
+
+    norm_d = tts.normalize_clause(
+        "OK-ங்க, patient ராகுல்-க்கு December 15-ல இருந்து 2 days-குள்ள 108 ambulance-க்கு call பண்ணுங்க."
+    )
+    assert "ஓகேங்க" in norm_d
+    assert "பேஷண்ட் ராகுலுக்கு" in norm_d
+    assert "டிசம்பர் ஃபிஃப்டீன்ல" in norm_d
+    assert "டூ டேஸுக்குள்ள" in norm_d
+    assert "ஒன் ஜீரோ எய்ட் ஆம்புலன்ஸுக்கு" in norm_d
 
 
 def test_tts_slower_pacing_and_tanglish_articulation_cushion() -> None:

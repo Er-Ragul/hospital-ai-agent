@@ -265,6 +265,11 @@ _INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
     "eighteen": "எய்ட்டீன்",
     "fourteenth": "ஃபோர்ட்டீன்த்",
     "fifteenth": "ஃபிஃப்டீன்த்",
+    "past": "பாஸ்ட்",
+    "digit": "டிஜிட்",
+    "digits": "டிஜிட்ஸ்",
+    "wait": "வெயிட்",
+    "slow": "ஸ்லோ",
 }
 
 # Tamil-script Tanglish loanwords with denser clusters that benefit from slightly gentler pacing
@@ -293,6 +298,79 @@ _CURRENCY_USD_RE = re.compile(r"\$(\d+(?:,\d+)*(?:\.\d+)?)")
 _PERCENT_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*%")
 _COMMA_NUM_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
 _EN_WORD_RE = re.compile(r"\b([A-Za-z]+(?:-[A-Za-z]+)?)\b")
+_HYPHEN_TAMIL_SUFFIX_RE = re.compile(r"([A-Za-z\u0B80-\u0BFF]+)-([\u0B80-\u0BFF]+)")
+
+_TA_PULLI = "\u0BCD"
+_TA_INDEP_VOWEL_TO_SIGN: Dict[str, str] = {
+    "அ": "",
+    "ஆ": "ா",
+    "இ": "ி",
+    "ஈ": "ீ",
+    "உ": "ு",
+    "ஊ": "ூ",
+    "எ": "ெ",
+    "ஏ": "ே",
+    "ஐ": "ை",
+    "ஒ": "ொ",
+    "ஓ": "ோ",
+    "ஔ": "ௌ",
+}
+_TA_FRONT_VOWELS = frozenset({"ி", "ீ", "ெ", "ே", "ை", "இ", "ஈ", "எ", "ஏ", "ஐ"})
+_TA_DOUBLING_STOPS = frozenset({"ட", "க", "ப", "த", "ற"})
+
+
+def fuse_tamil_sandhi(stem_ta: str, suffix_ta: str) -> str:
+    """Morphologically fuse a Tamil-script stem with a Tamil case/clitic suffix (புணர்ச்சி).
+
+    Examples:
+      - 'அப்டேட்' + 'க்கு' -> 'அப்டேட்டுக்கு'
+      - 'அவைலபிள்' + 'ஆ' -> 'அவைலபிளா'
+      - 'ஸ்லோ' + 'ஆ' -> 'ஸ்லோவா'
+      - 'டேட்' + 'க்கு' -> 'டேட்டுக்கு'
+      - 'டேட்' + 'ல' -> 'டேட்ல'
+      - 'ஓகே' + 'ங்க' -> 'ஓகேங்க'
+      - 'டாக்டர்' + 'அ' -> 'டாக்டர'
+      - 'டிஜிட்ஸ்' + 'உம்' -> 'டிஜிட்ஸும்'
+      - 'ஆம்புலன்ஸ்' + 'க்கு' -> 'ஆம்புலன்ஸுக்கு'
+      - 'ராகுல்' + 'க்கு' -> 'ராகுலுக்கு'
+    """
+    stem = stem_ta.strip()
+    suf = suffix_ta.strip()
+    if not stem or not suf:
+        return f"{stem}{suf}"
+
+    first_ch = suf[0]
+    # 1. Vowel-initial suffix (-ஆ, -அ, -உம், -ஆன்னு, -ஆம், -ஓட, -இல், etc.)
+    if first_ch in _TA_INDEP_VOWEL_TO_SIGN:
+        v_sign = _TA_INDEP_VOWEL_TO_SIGN[first_ch]
+        rest = suf[1:]
+        if stem.endswith(_TA_PULLI) and len(stem) >= 2:
+            base_cons = stem[-2]
+            # Double final stop 'ட்' after a single vowel (e.g., 'டேட்'+'ஆ' -> 'டேட்டா', 'சைட்'+'ஆ' -> 'சைட்டா')
+            if base_cons == "ட" and len(stem) >= 3 and stem[-3] != _TA_PULLI:
+                return f"{stem}ட{v_sign}{rest}"
+            return f"{stem[:-1]}{v_sign}{rest}"
+        # Vowel-ending stem -> insert Tamil glide ('ய்' after front vowels, 'வ்' after back/central vowels)
+        glide = "ய" if stem[-1] in _TA_FRONT_VOWELS else "வ"
+        return f"{stem}{glide}{v_sign}{rest}"
+
+    # 2. Dative suffixes (-க்கு, -க்காக)
+    if suf.startswith(("க்கு", "க்காக")):
+        if stem.endswith(_TA_PULLI) and len(stem) >= 2:
+            base_cons = stem[-2]
+            # Double final stop consonant after a vowel (e.g. 'அப்டேட்'+'க்கு' -> 'அப்டேட்டுக்கு', 'டேட்'+'க்கு' -> 'டேட்டுக்கு')
+            if base_cons in _TA_DOUBLING_STOPS and len(stem) >= 3 and stem[-3] != _TA_PULLI:
+                return f"{stem}{base_cons}ு{suf}"
+            # Epenthetic 'ு' after consonant clusters/liquids/sibilants/nasals ('வார்டுக்கு', 'ஆம்புலன்ஸுக்கு', 'ராகுலுக்கு', 'டைமுக்கு')
+            return f"{stem[:-1]}ு{suf}"
+        return f"{stem}{suf}"
+
+    # 3. '-குள்ள' after sibilant plural ('டேஸ்'+'குள்ள' -> 'டேஸுக்குள்ள')
+    if suf.startswith("குள்ள") and stem.endswith(f"ஸ{_TA_PULLI}"):
+        return f"{stem[:-1]}ுக்{suf}"
+
+    # 4. All other consonant-initial suffixes (-ல, -ங்க, -னு, -கிட்ட, -தான், etc.) -> seamless join
+    return f"{stem}{suf}"
 
 
 def _en_int_to_ta(n: int) -> str:
@@ -706,9 +784,33 @@ class IndicTinyTamilTTSService:
                 error=None,
             )
 
-    @staticmethod
-    def _preprocess_english_and_numbers(text: str, *, phone_lang: str = "en") -> str:
-        """Prepare Tamil, Tanglish, or pure-English text for crisp English numbers & English words."""
+    def _transliterate_en_token_to_ta(self, word: str) -> str:
+        """Convert a single ASCII English token into Tamil script using overrides + indic_tiny_tts transliterator."""
+        low = word.lower()
+        if low in _INDIC_TINY_EN_OVERRIDES:
+            return _INDIC_TINY_EN_OVERRIDES[low]
+        if self._engine is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                out = self._engine.normalize(word).strip()
+                if out and re.search(r"[\u0B80-\u0BFF]", out):
+                    return out
+        elif self._ensure_textnorm_ready() and self._textnorm_mod is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                res = self._textnorm_mod.normalize_for_inference(
+                    word, "ta", latin="read", reading="translit"
+                )
+                out = res.text.strip()
+                if self._vocab_chars is not None:
+                    out, _ = self._textnorm_mod.fit_vocab(out, self._vocab_chars)
+                out = out.strip()
+                if out and re.search(r"[\u0B80-\u0BFF]", out):
+                    return out
+        return _replace_latin_match(re.match(r".*", word))  # type: ignore[arg-type]
+
+    def _preprocess_english_and_numbers(self, text: str, *, phone_lang: str = "en") -> str:
+        """Prepare Tamil, Tanglish, or pure-English text for crisp English numbers, words & Tamil sandhi."""
         if not text:
             return ""
         s = unicodedata.normalize("NFC", text).strip()
@@ -723,15 +825,27 @@ class IndicTinyTamilTTSService:
         # 2. Expand symbols cleanly into English words
         s = s.replace("&", " அண்ட் ").replace("—", ", ").replace("–", ", ")
 
-        # 3. Detach Tanglish English-word + Tamil-suffix hyphen joins BEFORE number/word expansion
-        #    (e.g., "10:30 AM-க்கு" -> "10:30 AM க்கு", "available-ஆ" -> "available ஆ", "Hospital-ல" -> "Hospital ல")
-        s = re.sub(r"([A-Za-z0-9])-([\u0B80-\u0BFF]+)", r"\1 \2", s)
-
-        # 4. Expand ALL numbers into English pronunciation (phones, ages, dates, times, decimals, %)
+        # 3. Expand ALL numbers into English pronunciation (phones, ages, dates, times, decimals, %)
+        #    while preserving hyphen-attached Tamil suffixes (e.g., 'December 15-ல', '8 AM-ல', '10:30 AM-க்கு')
         s = expand_numbers_to_english_for_indic_tts(s, phone_lang=phone_lang)
+        s = re.sub(r"\s+-([\u0B80-\u0BFF]+)", r"-\1", s)
         s = re.sub(r"\s*\|\s*", ", ", s)
 
-        # 5. Apply curated English pronunciation overrides for words where rule-based transliteration stumbles
+        # 4. Morphologically fuse EVERY '<EnglishOrTamilStem>-<TamilSuffix>' using Tamil sandhi (புணர்ச்சி)
+        #    so 'update-க்கு' -> 'அப்டேட்டுக்கு', 'available-ஆ' -> 'அவைலபிளா', 'OK-ங்க' -> 'ஓகேங்க',
+        #    'date-ல' -> 'டேட்ல', 'slow-ஆ' -> 'ஸ்லோவா', 'ராகுல்-க்கு' -> 'ராகுலுக்கு'!
+        def _fuse_hyphen_suffix(match: re.Match[str]) -> str:
+            raw_stem = match.group(1)
+            ta_suffix = match.group(2)
+            if re.fullmatch(r"[A-Za-z]+", raw_stem):
+                stem_ta = self._transliterate_en_token_to_ta(raw_stem)
+            else:
+                stem_ta = raw_stem
+            return fuse_tamil_sandhi(stem_ta, ta_suffix)
+
+        s = _HYPHEN_TAMIL_SUFFIX_RE.sub(_fuse_hyphen_suffix, s)
+
+        # 5. Apply curated English pronunciation overrides for standalone English words
         def _override_en(match: re.Match[str]) -> str:
             raw = match.group(1)
             low = raw.lower()

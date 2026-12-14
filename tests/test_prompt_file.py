@@ -87,7 +87,7 @@ def test_prompt_rest_api_endpoints_and_restore() -> None:
         try:
             applied = client.post("/api/prompt/preset/hospital_receptionist")
             assert applied.status_code == 200
-            assert "ராகுல் மல்டி ஸ்பெஷாலிட்டி ஹாஸ்பிடல்" in applied.json()["content"]
+            assert "Rahul Multi Speciality Hospital" in applied.json()["content"]
             assert "State: Booking Appointment" in applied.json()["content"]
 
             custom = client.put("/api/prompt", json={"content": "நீங்கள் ஒரு நூலக உதவியாளர்."})
