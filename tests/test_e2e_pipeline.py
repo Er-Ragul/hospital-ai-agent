@@ -29,9 +29,9 @@ def test_rest_health_and_models_status() -> None:
         m = client.get("/api/models/status")
         assert m.status_code == 200
         models = m.json()["models"]
-        assert set(models.keys()) == {"silero_vad", "parakeet_tamil_stt", "gemma_llm", "indic_tiny_tts"}
+        assert set(models.keys()) == {"silero_vad", "parakeet_tamil_stt", "gemma_llm", "ninada_tts"}
         assert models["parakeet_tamil_stt"]["repo_id"] == "shrirajh/parakeet-tamil-kili"
-        assert models["indic_tiny_tts"]["repo_id"] == "sulabhkatiyar/indic-tiny-tts-tamil"
+        assert models["ninada_tts"]["repo_id"] == "gnumanth/ninada"
 
 
 def test_full_voice_pipeline_websocket_e2e_and_low_memory() -> None:
@@ -41,10 +41,10 @@ def test_full_voice_pipeline_websocket_e2e_and_low_memory() -> None:
         if not health["llama_cpp"]["reachable"]:
             pytest.skip("Local llama-server is not running on 127.0.0.1:8080")
 
-        # 1. Generate realistic Tamil female speech WAV via /api/tts/generate (24 kHz Indic Tiny TTS ONNX)
+        # 1. Generate realistic Tamil female speech WAV via /api/tts/generate (24 kHz Ninada v5.1.2 ONNX)
         tts_resp = client.post("/api/tts/generate", json={"text": "வணக்கம், எப்படி இருக்கிறீர்கள்?"})
         assert tts_resp.status_code == 200
-        assert tts_resp.headers["X-TTS-Model"] == "sulabhkatiyar/indic-tiny-tts-tamil"
+        assert tts_resp.headers["X-TTS-Model"] == "gnumanth/ninada"
         wav_bytes = tts_resp.content
 
         # 2. Run full voice turn over WS /ws/conversation with Low-Memory Mode enabled

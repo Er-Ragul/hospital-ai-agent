@@ -73,8 +73,8 @@ class Settings(BaseSettings):
     max_audio_duration_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
     stt_sample_rate: int = Field(default=16000)
     tts_sample_rate: int = Field(default=24000)
-    tts_speaker_id: int = Field(default=0, ge=0, le=1023)             # Indic Tiny TTS voice: 0=Female (ta_F, default), 1=Male (ta_M)
-    tts_emotion_id: int = Field(default=1, ge=0, le=31)             # Indic Tiny TTS quality tier: 0=Fast (4-step ODE), 1=Studio (8-step ODE, default)
+    tts_speaker_id: int = Field(default=0, ge=0, le=1023)             # Ninada voice: 0=Female (default), 1=Male
+    tts_emotion_id: int = Field(default=1, ge=0, le=31)             # Ninada tier: 0=Fast Mobile iSTFTNet, 1=Studio HiFi-GAN v1 (default)
     tts_voice_speed: float = Field(default=0.85, ge=0.5, le=2.0)    # 1.0 = normal, <1.0 = slower/clearer (0.85 default), >1.0 = faster
     tts_length_scale: float = Field(default=1.176, ge=0.5, le=2.0)  # Derived from 1.0 / tts_voice_speed (>1.0 = slower)
     user_response_wait_seconds: float = Field(default=5.0, ge=0.0, le=120.0)  # Seconds of silence before AI prompts caller to respond (0 disables)
@@ -108,7 +108,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def sync_tts_voice_speed_and_length_scale(self) -> "Settings":
-        """Map intuitive TTS_VOICE_SPEED (e.g. 0.85 = slower, 1.15 = faster) to TTS length_scale."""
+        """Map intuitive TTS_VOICE_SPEED (e.g. 0.85 = slower, 1.15 = faster) to Ninada length_scale."""
         if "tts_length_scale" in self.model_fields_set and "tts_voice_speed" not in self.model_fields_set:
             self.tts_voice_speed = round(max(0.5, min(2.0, 1.0 / self.tts_length_scale)), 3)
         else:

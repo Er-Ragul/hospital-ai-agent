@@ -1,4 +1,4 @@
-"""Automated tests for sulabhkatiyar/indic-tiny-tts-tamil 24 kHz ONNX TTS & English number/word normalization."""
+"""Automated tests for gnumanth/ninada v5.1.2 24 kHz ONNX TTS & upgraded Tamil/English normalizer."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from app.services.tamil_normalizer import (
     normalize_tamil_for_mms_tts,
     number_to_tamil,
 )
-from app.services.tts_service import IndicTinyTamilTTSService
+from app.services.tts_service import NinadaTTSService
 from tests.test_sentences import TAMIL_TEST_SENTENCES
 
 
@@ -23,8 +23,8 @@ def test_tamil_normalizer_handles_digits_3_and_8_and_mixed_english() -> None:
     assert "வைபை" in norm
 
 
-def test_indic_tiny_tts_onnx_synthesizes_tamil_tanglish_and_english_categories() -> None:
-    tts = IndicTinyTamilTTSService()
+def test_ninada_tts_onnx_synthesizes_tamil_tanglish_and_english_categories() -> None:
+    tts = NinadaTTSService()
     samples = [
         TAMIL_TEST_SENTENCES["greetings"][0],
         TAMIL_TEST_SENTENCES["numbers_and_dates"][0],
@@ -44,15 +44,15 @@ def test_indic_tiny_tts_onnx_synthesizes_tamil_tanglish_and_english_categories()
         rms = float(np.sqrt(np.mean(np.square(audio))))
         assert rms > 0.05, f"Synthesized audio RMS too quiet ({rms}) for {sentence!r}"
 
-    # Verify both Female (0) and Male (1) voices synthesize cleanly
+    # Verify both Female (0) Studio and Male (1) Mobile/Studio voices synthesize cleanly
     res_f = tts.synthesize_wav("வணக்கம், உங்க phone number 7010623482.", speaker_id=0, emotion_id=1)
     res_m = tts.synthesize_wav("வணக்கம், உங்க phone number 7010623482.", speaker_id=1, emotion_id=0)
     assert res_f.speaker_id == 0 and res_f.duration_s > 0.8
     assert res_m.speaker_id == 1 and res_m.duration_s > 0.8
 
 
-def test_indic_tiny_tts_pronounces_numbers_in_english_and_english_words() -> None:
-    tts = IndicTinyTamilTTSService()
+def test_ninada_tts_pronounces_numbers_in_english_and_routes_pure_english_natively() -> None:
+    tts = NinadaTTSService()
     tts.load(download_if_missing=False)
 
     text = "வணக்கம், Rahul Hospital-ல இருந்து பேசுறேன். Phone number 9876543210 correct-ஆ?"
@@ -64,22 +64,22 @@ def test_indic_tiny_tts_pronounces_numbers_in_english_and_english_words() -> Non
 
     norm1 = tts.normalize_clause("வணக்கம், Rahul Hospital-ல இருந்து பேசுறேன்.")
     norm2 = tts.normalize_clause("Phone number 9876543210 correct-ஆ?")
-    assert "ராகுல்" in norm1 and "ஹாஸ்பிடல்" in norm1
-    # Numbers are pronounced in English by default!
+    assert "ராகுல்" in norm1 and "ஹாஸ்பிடல்ல" in norm1
+    # Numbers are pronounced in English by default with crisp single-Aytham Ninada phonetics!
     assert "நைன் எய்ட் செவன் சிக்ஸ் ஃபைவ், ஃபோர் த்ரீ டூ ஒன் ஜீரோ" in norm2
     assert "கரெக்டா" in norm2
     assert tts.normalize_clause("... ?!") == ""
 
-    # Pure English sentences also transliterate cleanly into Indic Tiny TTS Tamil phonetics
-    en_norm = tts.normalize_clause("Hello, welcome to Rahul Hospital. Appointment on December 15 at 10:30 AM.")
-    assert "ஹலோ" in en_norm
-    assert "வெல்கம்" in en_norm
-    assert "அப்பாயின்ட்மெண்ட்" in en_norm
-    assert "டிசம்பர்" in en_norm
-    assert "ஃபிஃப்டீன்" in en_norm
-    assert "டென் தர்ட்டி" in en_norm
-    assert "ஏ எம்" in en_norm
-    assert not any(ch.isdigit() for ch in en_norm)
+    # Pure English sentences route natively to Ninada Indian English specialist (`en_female` / `en`)
+    en_clauses = tts.split_into_tts_clauses(
+        "Hello, welcome to Rahul Hospital. Your appointment is on December 15 at 10:30 AM."
+    )
+    assert len(en_clauses) == 2
+    assert all(lang == "en" for _, _, lang in en_clauses)
+    joined_en = " ".join(c for c, _, _ in en_clauses)
+    assert "fifteen" in joined_en.lower()
+    assert "ten thirty" in joined_en.lower()
+    assert not any(ch.isdigit() for ch in joined_en)
 
     result = tts.synthesize_wav("வணக்கம், appointment book பண்ணணுமா?")
     assert result.duration_s > 1.0
@@ -108,7 +108,7 @@ def test_realtime_2_to_3_word_streaming_phrase_extractor() -> None:
     assert rem3 == "சொல்லுங்க"
 
 
-def test_indic_tiny_tts_compresses_long_internal_pauses_and_continuous_sentences() -> None:
+def test_ninada_tts_compresses_long_internal_pauses_and_continuous_sentences() -> None:
     from app.services.webrtc_service import _extract_continuous_sentences
 
     sr = 24000
@@ -117,7 +117,7 @@ def test_indic_tiny_tts_compresses_long_internal_pauses_and_continuous_sentences
     dead_gap = np.zeros(int(sr * 0.8), dtype=np.float32)
     combined = np.concatenate([speech, dead_gap, speech]).astype(np.float32)
 
-    polished = IndicTinyTamilTTSService._compress_internal_pauses(combined, sr)
+    polished = NinadaTTSService._compress_internal_pauses(combined, sr)
     assert polished.size / sr < 1.05
     assert polished.size / sr > 0.85
 
@@ -129,7 +129,7 @@ def test_indic_tiny_tts_compresses_long_internal_pauses_and_continuous_sentences
     assert r2 == ["சரிங்க. Patient age என்னங்க?"]
     assert rem2 == "அடுத்தது"
 
-    tts = IndicTinyTamilTTSService()
+    tts = NinadaTTSService()
     slices = list(tts.synthesize_waveform_stream("வணக்கம், patient name என்னங்க?"))
     assert len(slices) >= 2
     total_samples = sum(s[0].size for s in slices)
@@ -138,7 +138,7 @@ def test_indic_tiny_tts_compresses_long_internal_pauses_and_continuous_sentences
 
 
 def test_tts_pronounces_all_numeric_formats_in_english_including_attached_and_phones() -> None:
-    tts = IndicTinyTamilTTSService()
+    tts = NinadaTTSService()
 
     # Tamil-attached numbers like 30வயசு, 108க்கு must be expanded in English (never dropped!)
     n1 = tts.normalize_clause("எனக்கு 30வயசு, 108க்கு கால் பண்ணணுமா?")
@@ -162,7 +162,7 @@ def test_tts_pronounces_all_numeric_formats_in_english_including_attached_and_ph
     assert len(init_clauses) == 2
     assert "வீ, பானு" in init_clauses[0][0]
     assert "ட்வென்ட்டி எய்ட்" in init_clauses[1][0]
-    assert "எஸ், கே, ராகுல்" in tts.normalize_clause("S. K. Rahul")
+    assert "எஸ், கே, ராகுல்" in tts.normalize_clause("S. K. Rahul", lang="ta")
 
     # Comma-formatted numbers, times, decimals (intact across '.'), percentages, Tamil numerals -> ALL English!
     n3_clauses = tts.split_into_tts_clauses(
@@ -178,15 +178,15 @@ def test_tts_pronounces_all_numeric_formats_in_english_including_attached_and_ph
     assert not any(ch.isdigit() for ch in n3)
 
 
-def test_tts_curated_english_overrides_and_tamil_sandhi_suffix_fusion() -> None:
-    tts = IndicTinyTamilTTSService()
+def test_tts_curated_english_overrides_sandhi_fusion_and_unseen_english_words() -> None:
+    tts = NinadaTTSService()
 
-    # Curated overrides + Tamil sandhi (புணர்ச்சி) suffix fusion:
-    # 'update-க்கு' -> 'அப்டேட்டுக்கு', 'available-ஆ' -> 'அவைலபிளா', 'slow-ஆ' -> 'ஸ்லோவா', 'date-க்கு' -> 'டேட்டுக்கு'
+    # Anti-slur spacing ('டிஜிட், ஃபோன்') + Tamil sandhi suffix fusion ('update-க்கு' -> 'அப்டேட்டுக்கு')
     norm_a = tts.normalize_clause("சரிங்க, appointment update-க்கு உங்க 10 digit phone number சொல்றீங்களா?")
-    assert "அப்பாயின்ட்மெண்ட் அப்டேட்டுக்கு" in norm_a
-    assert "டென் டிஜிட் ஃபோன் நம்பர்" in norm_a
+    assert "அப்பாயிண்ட்மென்ட் அப்டேட்டுக்கு" in norm_a
+    assert "டென் டிஜிட், ஃபோன் நம்பர்" in norm_a
 
+    # Single-Aytham 'ஃபிப்டீன்' (never double 'ஃபிஃப்டீன்') & Tamil sandhi fusion
     norm_b = tts.normalize_clause(
         "Cancel பண்றதுக்கு பதிலா Friday date-க்கு reschedule பண்ணிக்கலாமா?"
     )
@@ -198,7 +198,7 @@ def test_tts_curated_english_overrides_and_tamil_sandhi_suffix_fusion() -> None:
     norm_c = tts.normalize_clause(
         "Sorry-ங்க, உங்க cancellation revoke ஆயிடுச்சு, available-ஆ இருக்கு, slow-ஆ 10 digits-உம் சொல்லுங்க, stomach pain."
     )
-    assert "ஸாரிங்க" in norm_c
+    assert "சாரிங்க" in norm_c
     assert "கேன்சலேஷன்" in norm_c
     assert "ரிவோக்" in norm_c
     assert "அவைலபிளா" in norm_c
@@ -210,32 +210,40 @@ def test_tts_curated_english_overrides_and_tamil_sandhi_suffix_fusion() -> None:
         "OK-ங்க, patient ராகுல்-க்கு December 15-ல இருந்து 2 days-குள்ள 108 ambulance-க்கு call பண்ணுங்க."
     )
     assert "ஓகேங்க" in norm_d
-    assert "பேஷண்ட் ராகுலுக்கு" in norm_d
-    assert "டிசம்பர் ஃபிஃப்டீன்ல" in norm_d
+    assert "பேஷன்ட் ராகுலுக்கு" in norm_d
+    assert "டிசம்பர் ஃபிப்டீன்ல" in norm_d
+    assert "ஃபிஃப்" not in norm_d
     assert "டூ டேஸுக்குள்ள" in norm_d
     assert "ஒன் ஜீரோ எய்ட் ஆம்புலன்ஸுக்கு" in norm_d
+
+    # Unseen English words + acronyms in Tanglish clauses transliterate cleanly with zero Latin leftovers
+    norm_e = tts.normalize_clause("உங்க cardiology report மற்றும் MRI scan consultation-க்கு ready-ஆ இருக்கு.")
+    assert "கார்டியாலஜி" in norm_e
+    assert "எம் ஆர் ஐ" in norm_e
+    assert "கன்சல்டேஷனுக்கு" in norm_e
+    assert not any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in norm_e)
 
 
 def test_tts_slower_pacing_and_tanglish_articulation_cushion() -> None:
     from app.config import Settings
     from app.services.tts_service import _effective_clause_length_scale
 
-    # Verify code defaults (Female + Studio 8-step ODE + 0.85 speed) independent of live .env edits
+    # Verify code defaults (Female + Studio HiFi-GAN v1 + 0.85 speed) independent of live .env edits
     defaults = Settings(_env_file=None)
     assert defaults.tts_speaker_id == 0  # Female default
-    assert defaults.tts_emotion_id == 1  # Studio 8-step ODE default
+    assert defaults.tts_emotion_id == 1  # Studio HiFi-GAN v1 default
     assert defaults.tts_voice_speed == 0.85
     assert defaults.tts_length_scale >= 1.15
     assert Settings(_env_file=None, tts_voice_speed=1.25).tts_length_scale == 0.8
     assert Settings(_env_file=None, tts_voice_speed=0.75).tts_length_scale == 1.333
 
     # Tanglish-dense Tamil clauses get an extra pacing cushion over plain Tamil clauses
-    plain_ls = _effective_clause_length_scale("வணக்கம் எப்படி இருக்கீங்க", 1.18)
-    tanglish_ls = _effective_clause_length_scale("உங்க அப்பாயிண்ட்மென்ட்ட புது டேட்டுக்கு ரீஷெட்யூல் பண்ணிடலாமா", 1.18)
+    plain_ls = _effective_clause_length_scale("வணக்கம் எப்படி இருக்கீங்க", 1.18, "ta")
+    tanglish_ls = _effective_clause_length_scale("உங்க அப்பாயிண்ட்மென்ட்ட புது டேட்டுக்கு ரீஷெட்யூல் பண்ணிடலாமா", 1.18, "ta")
     assert plain_ls == 1.18
     assert tanglish_ls > plain_ls
 
-    tts = IndicTinyTamilTTSService()
+    tts = NinadaTTSService()
     sample = "உங்க அப்பாயிண்ட்மென்ட்ட புது டேட்டுக்கு ரீஷெட்யூல் பண்ணிடலாமா?"
     fast_res = tts.synthesize_wav(sample, length_scale=1.0)
     slow_res = tts.synthesize_wav(sample, length_scale=defaults.tts_length_scale)

@@ -767,6 +767,7 @@ def test_reschedule_spoken_tamil_ordinal_relative_dates_stt_typos_and_guardrail(
         "பதினாளாந்தேதி december.",
         prior_booking=st_switch.to_booking_dict(),
         prior_last_assistant=st_switch.fallback_reply,
+        reference_date=ref,
     )
     assert st_date.new_appointment_date is not None
     assert st_date.new_appointment_date.endswith("-14")

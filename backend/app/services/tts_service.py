@@ -1,25 +1,27 @@
-"""Text-to-Speech service using sulabhkatiyar/indic-tiny-tts-tamil (24 kHz ONNX Matcha-TTS + Vocos).
+"""Text-to-Speech service using gnumanth/ninada v5.1.2 (24 kHz ONNX Studio & Mobile Specialists).
 
-Verified ONNX architecture (sulabhkatiyar/indic-tiny-tts-tamil @ 17681b67fe591d4594a9d2da2efe116ce49575fd):
-  - Pure ONNX Runtime CPU + NumPy (zero PyTorch dependency):
-      * `onnx/text_encoder.onnx` (16.9 MiB) — Transformer text encoder + duration predictor
-      * `onnx/flow_decoder.onnx` (18.3 MiB) — Matcha flow-matching UNet Euler ODE decoder
-      * `onnx/vocoder.onnx`      (51.6 MiB) — Vocos 24,000 Hz spectral vocoder + NumPy ISTFT
-  - Voices:
-      * `0` -> `female` (`ta_F`, speaker id 14, calibrated length_scale 0.9596)
-      * `1` -> `male`   (`ta_M`, speaker id 15, calibrated length_scale 0.9784)
-  - Quality tiers (`TTS_EMOTION_ID`):
-      * `0` -> Fast Real-Time (4-step Euler ODE, ~0.06x RTF — ~16x faster than real-time on CPU)
-      * `1` -> Studio Quality (8-step Euler ODE, ~0.08x RTF — ~12x faster than real-time on CPU, default)
-  - English Numbers & English Words:
-      * ALL numbers (phone numbers in 5+5 breath groups, ages, dates, ordinals, times, decimals,
-        percentages, currency, counts, Tamil-attached digits) are pre-expanded into natural
-        English pronunciation (rendered in `indic-tiny-tts-tamil`'s native Tamil+Aytham `ஃப` phonology)
-        BEFORE `indic_tiny_tts`'s text normalizer runs, so digits are pronounced in English rather than
-        formal Tamil numerals.
-      * Embedded & pure English words use a curated pronunciation override dictionary for medical /
-        hospital / Tanglish terms combined with `indic_tiny_tts`'s native `latin-read-1.5` transliterator
-        (`ta.tsv.gz` + `en_words.tsv.gz`) so arbitrary English words are pronounced crisply.
+Verified ONNX architecture (gnumanth/ninada @ 25143ee2842dd7bd9e2955b94797d43590ca676e):
+  - Studio Tier (`onnx/ta_female.onnx`, `onnx/en_female.onnx`, `onnx/ta.onnx`, `onnx/en.onnx` — ~27.9 MiB):
+    Full un-distilled 24,000 Hz HiFi-GAN v1 VITS specialists (~0.40x RTF on CPU).
+  - Mobile Tier (`onnx_mobile/ta_female.onnx`, `onnx_mobile/en_female.onnx` — ~21.7 MiB):
+    Warm-started 24,000 Hz c8c8_384 iSTFTNet specialists (~0.17x RTF — ~6x faster than real-time on CPU!).
+  - Inputs : `input_ids` [1, T] int64 (native script interleaved with `<BLNK>`),
+             `scales` [3] float32 = `[length_scale, noise_scale, noise_scale_duration]`.
+  - Outputs: `waveform` [1, 1, N] float32 @ 24,000 Hz, `durations` [1, T] int64.
+
+Upgraded Tamil & English Normalization for Ninada v5.1.2:
+  - Pure English clauses (Latin script only) -> routed natively to Ninada Indian English (`en_female` / `en`).
+  - Tamil & casual Tanglish clauses -> synthesized in a single consistent 24 kHz Tamil voice (`ta_female` / `ta`)
+    with:
+      1. English numbers by default (`phone_lang="en"`): phone numbers in 5+5 breath groups, ages, dates,
+         ordinals, times, decimals, percentages, currency, Tamil numerals, and Tamil-attached digits—using
+         Ninada-calibrated single-Aytham Tamil phonetics (avoiding double-Aytham slurs).
+      2. Morphological Tamil Sandhi (புணர்ச்சி) suffix fusion (`fuse_tamil_sandhi`): seamlessly fuses
+         `English-தமிழ்` and `தமிழ்-தமிழ்` hyphenations (`update-க்கு` -> `அப்டேட்டுக்கு`,
+         `available-ஆ` -> `அவைலபிளா`, `slow-ஆ` -> `ஸ்லோவா`, `date-க்கு` -> `டேட்டுக்கு`,
+         `OK-ங்க` -> `ஓகேங்க`, `patient ராகுல்-க்கு` -> `பேஷன்ட் ராகுலுக்கு`).
+      3. Curated 260+ Ninada-tuned English-to-Tamil phonetic lexicon + English-aware syllable fallback
+         transliterator so both everyday Tanglish and unseen English words pronounce crisply.
 """
 
 from __future__ import annotations
@@ -29,11 +31,9 @@ import json
 import logging
 import math
 import re
-import sys
 import threading
 import time
 import unicodedata
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -47,6 +47,7 @@ from app.config import Settings, get_settings, reload_env_settings
 from app.models.manager import ModelManager, get_model_manager
 from app.models.registry import ModelStatus
 from app.services.tamil_normalizer import (
+    _LOANWORD_DICT,
     _replace_latin_match,
     expand_initials_for_tamil_tts,
     format_phone_digits_for_tamil_tts,
@@ -55,26 +56,33 @@ from app.services.tamil_normalizer import (
 
 logger = logging.getLogger(__name__)
 
-INDIC_TINY_VOICE_PRESETS: Dict[int, str] = {
-    0: "Female — Tamil & Tanglish (Indic Tiny TTS 24 kHz)",
-    1: "Male — Tamil & Tanglish (Indic Tiny TTS 24 kHz)",
+NINADA_VOICE_PRESETS: Dict[int, str] = {
+    0: "Female — Tamil & Indian English (Ninada v5.1.2 24 kHz)",
+    1: "Male — Tamil & Indian English (Ninada v5.1.2 24 kHz)",
 }
 
-INDIC_TINY_TIER_PRESETS: Dict[int, str] = {
-    0: "Fast Real-Time (4-step Matcha ODE 24 kHz — ~16x real-time)",
-    1: "Studio Quality (8-step Matcha ODE 24 kHz — Highest Clarity, Default)",
+NINADA_TIER_PRESETS: Dict[int, str] = {
+    0: "Fast Real-Time (Mobile iSTFTNet 24 kHz)",
+    1: "Studio Quality (HiFi-GAN v1 24 kHz — Highest Clarity, Default)",
 }
 
 # Backwards-compatible preset aliases
-NINADA_VOICE_PRESETS = INDIC_TINY_VOICE_PRESETS
-NINADA_TIER_PRESETS = INDIC_TINY_TIER_PRESETS
-POCKET_VOICE_PRESETS = INDIC_TINY_VOICE_PRESETS
-POCKET_QUALITY_PRESETS = INDIC_TINY_TIER_PRESETS
+INDIC_TINY_VOICE_PRESETS = NINADA_VOICE_PRESETS
+INDIC_TINY_TIER_PRESETS = NINADA_TIER_PRESETS
+POCKET_VOICE_PRESETS = NINADA_VOICE_PRESETS
+POCKET_QUALITY_PRESETS = NINADA_TIER_PRESETS
 
 # Tamil Unicode digits (௦..௯) -> ASCII 0..9
 _TAMIL_DIGIT_TRANS = str.maketrans("௦௧௨௩௪௫௬௭௮௯", "0123456789")
 
-# Crisp Tamil-script English number words tuned for `indic-tiny-tts-tamil`'s native vocab (incl. `ஃப` for 'f')
+_EN_ONES = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_EN_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+# Ninada-calibrated Tamil-script English number words (single Aytham `ஃப` for crisp 'f', never double `ஃப...ஃப`)
 _EN_DIGITS_TA: Dict[str, str] = {
     "0": "ஜீரோ",
     "1": "ஒன்",
@@ -90,12 +98,12 @@ _EN_DIGITS_TA: Dict[str, str] = {
 
 _EN_ONES_TA: Tuple[str, ...] = (
     "ஜீரோ", "ஒன்", "டூ", "த்ரீ", "ஃபோர்", "ஃபைவ்", "சிக்ஸ்", "செவன்", "எய்ட்", "நைன்",
-    "டென்", "இலெவன்", "ட்வெல்வ்", "தேர்ட்டீன்", "ஃபோர்ட்டீன்", "ஃபிஃப்டீன்", "சிக்ஸ்டீன்",
+    "டென்", "இலெவன்", "ட்வெல்வ்", "தேர்ட்டீன்", "ஃபோர்டீன்", "ஃபிப்டீன்", "சிக்ஸ்டீன்",
     "செவன்டீன்", "எய்ட்டீன்", "நைன்டீன்",
 )
 
 _EN_TENS_TA: Tuple[str, ...] = (
-    "", "", "ட்வென்ட்டி", "தர்ட்டி", "ஃபார்ட்டி", "ஃபிஃப்டி", "சிக்ஸ்டி", "செவன்ட்டி", "எய்ட்டி", "நைன்ட்டி",
+    "", "", "ட்வென்ட்டி", "தர்ட்டி", "ஃபார்ட்டி", "ஃபிப்டி", "சிக்ஸ்டி", "செவன்ட்டி", "எய்ட்டி", "நைன்ட்டி",
 )
 
 _EN_ORDINAL_ONES_TA: Dict[int, str] = {
@@ -103,17 +111,17 @@ _EN_ORDINAL_ONES_TA: Dict[int, str] = {
     2: "செகண்ட்",
     3: "தேர்ட்",
     4: "ஃபோர்த்",
-    5: "ஃபிஃப்த்",
+    5: "ஃபிப்த்",
     6: "சிக்ஸ்த்",
     7: "செவன்த்",
     8: "எய்த்",
     9: "நைன்த்",
     10: "டென்த்",
     11: "இலெவன்த்",
-    12: "ட்வெல்ஃப்த்",
+    12: "ட்வெல்வ்த்",
     13: "தேர்ட்டீன்த்",
-    14: "ஃபோர்ட்டீன்த்",
-    15: "ஃபிஃப்டீன்த்",
+    14: "ஃபோர்டீன்த்",
+    15: "ஃபிப்டீன்த்",
     16: "சிக்ஸ்டீன்த்",
     17: "செவன்டீன்த்",
     18: "எய்ட்டீன்த்",
@@ -137,10 +145,10 @@ _EN_MONTHS_TA: Dict[int, str] = {
     12: "டிசம்பர்",
 }
 
-# Curated overrides for English words where `indic_tiny_tts`'s fallback rule transliterator stumbles
-# (all other English words pass cleanly to `indic_tiny_tts`'s built-in `latin-read-1.5` lexicon + G2P).
-_INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
-    # Hospital / booking / conversation terms
+# Curated Ninada v5.1.2 English -> Tamil phonetic lexicon (merges _LOANWORD_DICT + Ninada Aytham & system_prompt terms)
+_NINADA_EN_TO_TA: Dict[str, str] = {
+    **_LOANWORD_DICT,
+    # Core hospital, booking & conversation terms (tuned for Ninada `ta` acoustic clarity)
     "rahul": "ராகுல்",
     "gemma": "ஜெம்மா",
     "multispeciality": "மல்டி ஸ்பெஷாலிட்டி",
@@ -148,8 +156,8 @@ _INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
     "speciality": "ஸ்பெஷாலிட்டி",
     "specialty": "ஸ்பெஷாலிட்டி",
     "hospital": "ஹாஸ்பிடல்",
-    "appointment": "அப்பாயின்ட்மெண்ட்",
-    "appointments": "அப்பாயின்ட்மெண்ட்ஸ்",
+    "appointment": "அப்பாயிண்ட்மென்ட்",
+    "appointments": "அப்பாயிண்ட்மென்ட்ஸ்",
     "reschedule": "ரீஷெட்யூல்",
     "rescheduled": "ரீஷெட்யூல்ட்",
     "rescheduling": "ரீஷெட்யூலிங்",
@@ -168,26 +176,108 @@ _INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
     "confirmation": "கன்ஃபர்மேஷன்",
     "booked": "புக்ட்",
     "booking": "புக்கிங்",
-    "patient": "பேஷண்ட்",
-    "patients": "பேஷண்ட்ஸ்",
+    "book": "புக்",
+    "patient": "பேஷன்ட்",
+    "patients": "பேஷன்ட்ஸ்",
     "doctor": "டாக்டர்",
     "doctors": "டாக்டர்ஸ்",
     "phone": "ஃபோன்",
     "number": "நம்பர்",
-    "details": "டீட்டெயில்ஸ்",
-    "detail": "டீட்டெயில்",
+    "numbers": "நம்பர்ஸ்",
+    "details": "டீடெயில்ஸ்",
+    "detail": "டீடெயில்",
     "available": "அவைலபிள்",
     "emergency": "எமர்ஜென்சி",
     "ambulance": "ஆம்புலன்ஸ்",
+    "ward": "வார்டு",
     "reception": "ரிசெப்ஷன்",
     "checkup": "செக்கப்",
     "consultation": "கன்சல்டேஷன்",
     "consult": "கன்சல்ட்",
     "registered": "ரெஜிஸ்டர்ட்",
     "register": "ரெஜிஸ்டர்",
-    # Medical symptoms & specialties
+    "active": "ஆக்டிவ்",
+    "update": "அப்டேட்",
+    "updated": "அப்டேட்டட்",
+    "contact": "காண்டாக்ட்",
+    "specific": "ஸ்பெசிஃபிக்",
+    "maximum": "மேக்ஸிமம்",
+    "response": "ரெஸ்பான்ஸ்",
+    "respond": "ரெஸ்பாண்ட்",
+    "side": "சைட்",
+    "line": "லைன்",
+    "voice": "வாய்ஸ்",
+    "call": "கால்",
+    "cut": "கட்",
+    "try": "ட்ரை",
+    "note": "நோட்",
+    "past": "பாஸ்ட்",
+    "new": "நியூ",
+    "day": "டே",
+    "days": "டேஸ்",
+    "sir": "சார்",
+    "madam": "மேடம்",
+    "ma'am": "மேடம்",
+    "server": "சர்வர்",
+    "connect": "கனெக்ட்",
+    "connected": "கனெக்டட்",
+    "clear": "கிளியர்",
+    "correct": "கரெக்ட்",
+    "slow": "ஸ்லோ",
+    "wait": "வெயிட்",
+    "check": "செக்",
+    "help": "ஹெல்ப்",
+    "change": "சேஞ்ச்",
+    "open": "ஓபன்",
+    "daily": "டெய்லி",
+    "time": "டைம்",
+    "date": "டேட்",
+    "digit": "டிஜிட்",
+    "digits": "டிஜிட்ஸ்",
+    "problem": "ப்ராப்ளம்",
+    "problems": "ப்ராப்ளம்ஸ்",
+    "health": "ஹெல்த்",
+    "issue": "இஷ்யூ",
+    "issues": "இஷ்யூஸ்",
+    "suggest": "சஜஸ்ட்",
+    "medicine": "மெடிசின்",
+    "medicines": "மெடிசின்ஸ்",
+    "take": "டேக்",
+    "care": "கேர்",
+    # Crisp single-Aytham 'f' English words
     "fever": "ஃபீவர்",
     "cough": "காஃப்",
+    "friday": "ஃப்ரைடே",
+    "february": "ஃபெப்ரவரி",
+    "wifi": "வைஃபை",
+    "wi-fi": "வைஃபை",
+    "free": "ஃப்ரீ",
+    "office": "ஆஃபீஸ்",
+    "coffee": "காஃபி",
+    "fast": "ஃபாஸ்ட்",
+    "fine": "ஃபைன்",
+    "first": "ஃபர்ஸ்ட்",
+    "follow": "ஃபாலோ",
+    "followup": "ஃபாலோ அப்",
+    "family": "ஃபேமிலி",
+    "form": "ஃபார்ம்",
+    "full": "ஃபுல்",
+    "after": "ஆஃப்டர்",
+    "afternoon": "ஆஃப்டர்நூன்",
+    "before": "பிஃபோர்",
+    "pharmacy": "ஃபார்மசி",
+    "physiotherapy": "ஃபிசியோதெரபி",
+    "info": "இன்ஃபோ",
+    "information": "இன்ஃபர்மேஷன்",
+    "offline": "ஆஃப்லைன்",
+    "staff": "ஸ்டாஃப்",
+    "shift": "ஷிஃப்ட்",
+    "left": "லெஃப்ட்",
+    "safe": "சேஃப்",
+    "life": "லைஃப்",
+    "profile": "ப்ரொஃபைல்",
+    "different": "டிஃபரன்ட்",
+    # Medical symptoms & specialties
     "cold": "கோல்ட்",
     "headache": "ஹெடேக்",
     "stomach": "ஸ்டமக்",
@@ -205,23 +295,27 @@ _INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
     "dermatology": "டெர்மட்டாலஜி",
     "gynecology": "கைனகாலஜி",
     "pediatrics": "பீடியாட்ரிக்ஸ்",
-    "physiotherapy": "ஃபிசியோதெரபி",
     "diabetes": "டயாபடிஸ்",
     "thyroid": "தைராய்டு",
     "allergy": "அலர்ஜி",
     "asthma": "ஆஸ்துமா",
     "migraine": "மைக்ரேன்",
     "prescription": "ப்ரிஸ்க்ரிப்ஷன்",
-    "medicine": "மெடிசின்",
-    "medicines": "மெடிசின்ஸ்",
     "tablet": "டேப்லெட்",
     "tablets": "டேப்லெட்ஸ்",
     "paracetamol": "பாராசிட்டமால்",
     "vaccine": "வேக்சின்",
     "vaccination": "வேக்சினேஷன்",
     "surgery": "சர்ஜரி",
-    "pharmacy": "ஃபார்மசி",
     "insurance": "இன்சூரன்ஸ்",
+    "billing": "பில்லிங்",
+    "report": "ரிப்போர்ட்",
+    "reports": "ரிப்போர்ட்ஸ்",
+    "scan": "ஸ்கேன்",
+    "test": "டெஸ்ட்",
+    "blood": "பிளட்",
+    "pressure": "பிரஷர்",
+    "clinic": "கிளினிக்",
     "xray": "எக்ஸ் ரே",
     "x-ray": "எக்ஸ் ரே",
     "mri": "எம் ஆர் ஐ",
@@ -231,58 +325,98 @@ _INDIC_TINY_EN_OVERRIDES: Dict[str, str] = {
     "opd": "ஓ பி டி",
     "ent": "இ என் டி",
     "bp": "பி பி",
-    # Calendar & time words
+    # Everyday greetings, replies & connectors
     "january": "ஜனவரி",
-    "february": "ஃபெப்ரவரி",
-    "friday": "ஃப்ரைடே",
+    "march": "மார்ச்",
+    "april": "ஏப்ரல்",
+    "may": "மே",
+    "june": "ஜூன்",
+    "july": "ஜூலை",
+    "august": "ஆகஸ்ட்",
+    "september": "செப்டம்பர்",
+    "october": "அக்டோபர்",
+    "november": "நவம்பர்",
+    "december": "டிசம்பர்",
     "tomorrow": "டுமாரோ",
     "yesterday": "எஸ்டர்டே",
     "today": "டுடே",
     "am": "ஏ எம்",
     "pm": "பி எம்",
-    # Common everyday English / tech / abbreviations
-    "ai": "ஏ ஐ",
-    "cpu": "சி பி யூ",
-    "gpu": "ஜி பி யூ",
-    "ram": "ராம்",
-    "gb": "ஜி பி",
-    "mb": "எம் பி",
-    "wifi": "வைஃபை",
-    "wi-fi": "வைஃபை",
-    "whatsapp": "வாட்ஸ்அப்",
-    "youtube": "யூடியூப்",
-    "google": "கூகுள்",
     "ok": "ஓகே",
     "okay": "ஓகே",
     "bye": "பாய்",
     "hi": "ஹாய்",
     "hello": "ஹலோ",
-    "thanks": "தேங்க்ஸ்",
-    "sorry": "ஸாரி",
+    "yes": "யெஸ்",
+    "no": "நோ",
+    "sorry": "சாரி",
+    "thanks": "தாங்க்ஸ்",
+    "thank": "தாங்க்",
     "please": "ப்ளீஸ்",
     "welcome": "வெல்கம்",
+    "and": "அண்ட்",
+    "or": "ஆர்",
+    "for": "ஃபார்",
+    "from": "ஃப்ரம்",
+    "to": "டூ",
+    "in": "இன்",
+    "on": "ஆன்",
+    "at": "அட்",
+    "the": "த",
+    "is": "இஸ்",
+    "are": "ஆர்",
+    "your": "யுவர்",
+    "my": "மை",
+    "you": "யூ",
+    "we": "வீ",
+    "address": "அட்ரஸ்",
+    "location": "லொகேஷன்",
+    "whatsapp": "வாட்ஸ்அப்",
+    "youtube": "யூடியூப்",
+    "google": "கூகுள்",
+    "email": "இமெயில்",
+    "message": "மெசேஜ்",
+    "sms": "எஸ் எம் எஸ்",
+    "otp": "ஓ டி பி",
+    "id": "ஐ டி",
+    "token": "டோக்கன்",
+    "slot": "ஸ்லாட்",
+    "slots": "ஸ்லாட்ஸ்",
+    "timing": "டைமிங்",
+    "timings": "டைமிங்ஸ்",
+    "morning": "மார்னிங்",
+    "evening": "ஈவினிங்",
+    "night": "நைட்",
+    "hour": "ஹவர்",
+    "hours": "ஹவர்ஸ்",
+    "minute": "மினிட்",
+    "minutes": "மினிட்ஸ்",
+    "second": "செகண்ட்",
+    "seconds": "செகண்ட்ஸ்",
+    "next": "நெக்ஸ்ட்",
+    "last": "லாஸ்ட்",
+    "week": "வீக்",
+    "month": "மன்த்",
+    "year": "இயர்",
     "thirteen": "தேர்ட்டீன்",
+    "fourteen": "ஃபோர்டீன்",
+    "fifteen": "ஃபிப்டீன்",
     "eighteen": "எய்ட்டீன்",
-    "fourteenth": "ஃபோர்ட்டீன்த்",
-    "fifteenth": "ஃபிஃப்டீன்த்",
-    "past": "பாஸ்ட்",
-    "digit": "டிஜிட்",
-    "digits": "டிஜிட்ஸ்",
-    "wait": "வெயிட்",
-    "slow": "ஸ்லோ",
+    "forty": "ஃபார்ட்டி",
+    "fifty": "ஃபிப்டி",
 }
 
-# Tamil-script Tanglish loanwords with denser clusters that benefit from slightly gentler pacing
+# Tamil-script Tanglish loanwords with denser consonant clusters that benefit from slightly gentler VITS pacing
 _TANGLISH_LOANWORD_RE = re.compile(
     r"அப்பாயிண்ட்மென்ட்|அப்பாயின்ட்மெண்ட்|ரீஷெட்யூல்|கேன்சலேஷன்|கேன்சல்|ரெஜிஸ்டர்ட்|ஸ்பெஷாலிட்டி|"
-    r"ஹாஸ்பிடல்|ஹாஸ்பிட்டல்|கன்ஃபார்ம்|கன்ஃபர்ம்|கன்பார்ம்|அவைலபிள|டீடெயில்ஸ்|டீட்டெயில்ஸ்|எமர்ஜென்சி|கன்சல்ட்|"
-    r"ரீஸ்டோர்|ரிவோக்|பேஷன்ட்|பேஷண்ட்|புக்கிங்|ஆம்புலன்|சஜெஸ்ட்|அப்டேட்|ரெக்வெஸ்ட்|"
-    r"பிராசஸ்|கனெக்ட்|வெயிட்|கரெக்ட்|கிளியரா|ஆக்டிவ்|காண்டாக்ட்|இஷ்யூ|"
-    r"டாக்டர்|டேட்|போன்|ஃபோன்|நம்பர்|ஹெல்ப்|சர்வர்|வாய்ஸ்|லைன்ல|தாங்க்ஸ்|தேங்க்ஸ்|சாரி|ஸாரி"
+    r"ஹாஸ்பிடல்|கன்ஃபார்ம்|கன்பார்ம்|அவைலபிள|டீடெயில்ஸ்|எமர்ஜென்சி|கன்சல்ட்|"
+    r"ரீஸ்டோர்|ரிவோக்|பேஷன்ட்|புக்கிங்|ஆம்புலன்|சஜஸ்ட்|அப்டேட்|ரெக்வெஸ்ட்|ரெஸ்பான்ஸ்|"
+    r"பிராசஸ்|கனெக்ட்|வெயிட்|கரெக்ட்|கிளியர|ஆக்டிவ்|காண்டாக்ட்|இஷ்யூ|ப்ராப்ளம்|"
+    r"டாக்டர்|டேட்|போன்|ஃபோன்|நம்பர்|ஹெல்ப்|சர்வர்|வாய்ஸ்|லைன்ல|தாங்க்ஸ்|சாரி"
 )
 _LONG_TANGLISH_RE = re.compile(
     r"அப்பாயிண்ட்மென்ட்|அப்பாயின்ட்மெண்ட்|ரீஷெட்யூல்|கேன்சலேஷன்|ரெஜிஸ்டர்ட்|ஸ்பெஷாலிட்டி|"
-    r"ஹாஸ்பிடல்|ஹாஸ்பிட்டல்|எமர்ஜென்சி|அவைலபிள|டீடெயில்ஸ்|டீட்டெயில்ஸ்|காண்டாக்ட்"
+    r"ஹாஸ்பிடல்|எமர்ஜென்சி|அவைலபிள|டீடெயில்ஸ்|காண்டாக்ட்|ரெஸ்பான்ஸ்"
 )
 
 _GROUPED_PHONE_RE = re.compile(r"(?<!\d)(\+91[\s\-]*)?(\d{3,5}(?:[\s\-]+\d{2,5}){1,3})(?!\d)")
@@ -297,7 +431,7 @@ _CURRENCY_RS_RE = re.compile(r"(?:₹|Rs\.?\s*)(\d+(?:,\d+)*(?:\.\d+)?)", re.IGN
 _CURRENCY_USD_RE = re.compile(r"\$(\d+(?:,\d+)*(?:\.\d+)?)")
 _PERCENT_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*%")
 _COMMA_NUM_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
-_EN_WORD_RE = re.compile(r"\b([A-Za-z]+(?:-[A-Za-z]+)?)\b")
+_EN_WORD_RE = re.compile(r"\b([A-Za-z]+(?:['’][A-Za-z]+)?(?:-[A-Za-z]+)?)\b")
 _HYPHEN_TAMIL_SUFFIX_RE = re.compile(r"([A-Za-z\u0B80-\u0BFF]+)-([\u0B80-\u0BFF]+)")
 
 _TA_PULLI = "\u0BCD"
@@ -346,7 +480,7 @@ def fuse_tamil_sandhi(stem_ta: str, suffix_ta: str) -> str:
         rest = suf[1:]
         if stem.endswith(_TA_PULLI) and len(stem) >= 2:
             base_cons = stem[-2]
-            # Double final stop 'ட்' after a single vowel (e.g., 'டேட்'+'ஆ' -> 'டேட்டா', 'சைட்'+'ஆ' -> 'சைட்டா')
+            # Double final stop 'ட்' after a single vowel ('டேட்'+'ஆ' -> 'டேட்டா', 'சைட்'+'ஆ' -> 'சைட்டா')
             if base_cons == "ட" and len(stem) >= 3 and stem[-3] != _TA_PULLI:
                 return f"{stem}ட{v_sign}{rest}"
             return f"{stem[:-1]}{v_sign}{rest}"
@@ -358,10 +492,8 @@ def fuse_tamil_sandhi(stem_ta: str, suffix_ta: str) -> str:
     if suf.startswith(("க்கு", "க்காக")):
         if stem.endswith(_TA_PULLI) and len(stem) >= 2:
             base_cons = stem[-2]
-            # Double final stop consonant after a vowel (e.g. 'அப்டேட்'+'க்கு' -> 'அப்டேட்டுக்கு', 'டேட்'+'க்கு' -> 'டேட்டுக்கு')
             if base_cons in _TA_DOUBLING_STOPS and len(stem) >= 3 and stem[-3] != _TA_PULLI:
                 return f"{stem}{base_cons}ு{suf}"
-            # Epenthetic 'ு' after consonant clusters/liquids/sibilants/nasals ('வார்டுக்கு', 'ஆம்புலன்ஸுக்கு', 'ராகுலுக்கு', 'டைமுக்கு')
             return f"{stem[:-1]}ு{suf}"
         return f"{stem}{suf}"
 
@@ -373,8 +505,36 @@ def fuse_tamil_sandhi(stem_ta: str, suffix_ta: str) -> str:
     return f"{stem}{suf}"
 
 
+def _effective_clause_length_scale(clause_text: str, base_ls: float, lang: str = "ta") -> float:
+    """Apply a gentle pacing cushion on Tanglish-dense Tamil clauses for crisp consonant articulation."""
+    if lang != "ta":
+        return max(0.55, min(1.8, base_ls))
+    hits = _TANGLISH_LOANWORD_RE.findall(clause_text)
+    if not hits:
+        return max(0.55, min(1.8, base_ls))
+    bonus = 0.06 if (len(hits) >= 2 or _LONG_TANGLISH_RE.search(clause_text)) else 0.03
+    return max(0.55, min(1.8, base_ls + bonus))
+
+
+def _en_int_to_words(n: int) -> str:
+    if n < 0:
+        return "minus " + _en_int_to_words(-n)
+    if n < 20:
+        return _EN_ONES[n]
+    if n < 100:
+        t, r = divmod(n, 10)
+        return _EN_TENS[t] if r == 0 else f"{_EN_TENS[t]} {_EN_ONES[r]}"
+    if n < 1000:
+        h, r = divmod(n, 100)
+        return f"{_EN_ONES[h]} hundred" if r == 0 else f"{_EN_ONES[h]} hundred {_en_int_to_words(r)}"
+    if n < 1_000_000:
+        k, r = divmod(n, 1000)
+        return f"{_en_int_to_words(k)} thousand" if r == 0 else f"{_en_int_to_words(k)} thousand {_en_int_to_words(r)}"
+    return " ".join(_EN_ONES[int(d)] for d in str(n))
+
+
 def _en_int_to_ta(n: int) -> str:
-    """Convert a non-negative integer into crisp Tamil-script English pronunciation."""
+    """Convert a non-negative integer into Ninada-calibrated Tamil-script English pronunciation."""
     if n < 0:
         return "மைனஸ் " + _en_int_to_ta(-n)
     if n < 20:
@@ -438,13 +598,8 @@ def _format_phone_english_ta(digits: str, *, include_plus91: bool = False) -> st
     return f"பிளஸ் நைன் ஒன், {body}" if include_plus91 else body
 
 
-def expand_numbers_to_english_for_indic_tts(text: str, *, phone_lang: str = "en") -> str:
-    """Expand ALL numbers (phones, ages, dates, times, decimals, currency, ordinals) into English speech.
-
-    Emits `indic-tiny-tts-tamil`-native Tamil-script English words (with `ஃப` for 'f') BEFORE
-    `indic_tiny_tts`'s own textnorm runs, preventing digits from being converted into formal Tamil numerals.
-    If `phone_lang='ta'` is explicitly requested, phone numbers use Tamil digits while other numbers stay English.
-    """
+def expand_numbers_to_english_for_ninada(text: str, *, phone_lang: str = "en") -> str:
+    """Expand ALL numbers (phones, ages, dates, times, decimals, currency, ordinals) into English speech for Ninada."""
     if not text:
         return ""
     s = unicodedata.normalize("NFC", text).translate(_TAMIL_DIGIT_TRANS)
@@ -536,13 +691,124 @@ def expand_numbers_to_english_for_indic_tts(text: str, *, phone_lang: str = "en"
     return s
 
 
-def _effective_clause_length_scale(clause_text: str, base_ls: float) -> float:
-    """Apply a subtle pacing cushion on Tanglish-dense Tamil clauses for crisp consonant clarity."""
-    hits = _TANGLISH_LOANWORD_RE.findall(clause_text)
-    if not hits:
-        return max(0.55, min(1.8, base_ls))
-    bonus = 0.04 if (len(hits) >= 2 or _LONG_TANGLISH_RE.search(clause_text)) else 0.02
-    return max(0.55, min(1.8, base_ls + bonus))
+# Backwards-compatible alias
+expand_numbers_to_english_for_indic_tts = expand_numbers_to_english_for_ninada
+
+
+def _transliterate_en_token_for_ninada(word: str) -> str:
+    """Convert an English word into natural, Ninada-friendly Tamil phonetics."""
+    clean = word.strip().strip("'’")
+    if not clean:
+        return ""
+    low = clean.lower()
+    if low in _NINADA_EN_TO_TA:
+        return _NINADA_EN_TO_TA[low]
+
+    # Handle hyphenated English compounds like 'follow-up', 'check-in', 'self-care'
+    if "-" in low:
+        parts = [_transliterate_en_token_for_ninada(p) for p in low.split("-") if p]
+        return " ".join(p for p in parts if p)
+
+    # Handle English possessives ("doctor's" -> "டாக்டர்ஸ்")
+    if low.endswith("'s") or low.endswith("’s"):
+        base = _transliterate_en_token_for_ninada(low[:-2])
+        return f"{base}ஸ்" if base else ""
+
+    # Short all-caps acronyms (2-4 letters like 'MRI', 'ICU', 'OPD', 'SMS', 'ENT', 'ECG') -> pronounce letter by letter
+    if clean.isupper() and 2 <= len(clean) <= 4 and low not in _NINADA_EN_TO_TA:
+        letter_map = {
+            "a": "ஏ", "b": "பி", "c": "சி", "d": "டி", "e": "இ", "f": "எஃப்", "g": "ஜி",
+            "h": "எச்", "i": "ஐ", "j": "ஜே", "k": "கே", "l": "எல்", "m": "எம்", "n": "என்",
+            "o": "ஓ", "p": "பி", "q": "க்யூ", "r": "ஆர்", "s": "எஸ்", "t": "டி", "u": "யூ",
+            "v": "வி", "w": "டபிள்யூ", "x": "எக்ஸ்", "y": "ஒய்", "z": "இசட்",
+        }
+        return " ".join(letter_map.get(ch, "") for ch in low if ch in letter_map)
+
+    # English-aware phonetic rewrite rules before syllable transliteration so unseen words sound natural
+    ph = low
+    # Common English suffixes
+    suffix_ta = ""
+    for suf, ta_suf in (
+        ("tion", "ஷன்"),
+        ("sion", "ஷன்"),
+        ("ment", "மென்ட்"),
+        ("able", "அபிள்"),
+        ("ible", "இபிள்"),
+        ("ness", "னெஸ்"),
+        ("less", "லெஸ்"),
+        ("ful", "ஃபுல்"),
+        ("ing", "இங்"),
+    ):
+        if len(ph) > len(suf) + 2 and ph.endswith(suf):
+            ph = ph[: -len(suf)]
+            suffix_ta = ta_suf
+            break
+
+    # Trim silent trailing 'e' on longer words (e.g. 'care', 'make', 'home', 'service')
+    if len(ph) >= 4 and ph.endswith("e") and ph[-2] not in "aeiou":
+        ph = ph[:-1]
+
+    # Normalize English spelling patterns to closer Tamil phonetic letters
+    ph = ph.replace("ph", "f").replace("wh", "v").replace("qu", "kv").replace("x", "ks")
+    ph = re.sub(r"([bcdfghjklmnpqrstvwxyz])\1+", r"\1", ph)  # collapse doubled English consonants
+
+    stem_ta = _replace_latin_match(re.match(r".*", ph))  # type: ignore[arg-type]
+    # Upgrade leading 'ப' to 'ஃப' when English word started with 'f'/'ph' (single Aytham only!)
+    if low.startswith(("f", "ph")) and stem_ta.startswith("ப") and "ஃ" not in stem_ta:
+        stem_ta = "ஃ" + stem_ta
+
+    combined = f"{stem_ta}{suffix_ta}"
+    # Guard against accidental double Aytham inside one word (slurs Ninada VITS)
+    if combined.count("ஃ") > 1:
+        first_idx = combined.find("ஃ")
+        combined = combined[: first_idx + 1] + combined[first_idx + 1 :].replace("ஃ", "")
+    return combined
+
+
+def _normalize_english_clause(text: str) -> str:
+    """Normalize an English clause (grouped phone numbers, numbers, symbols) for Ninada Indian English ONNX."""
+    t = unicodedata.normalize("NFC", text or "").strip()
+    t = t.replace("&", " and ").replace("%", " percent ").replace("₹", " rupees ").replace("$", " dollars ")
+    t = re.sub(r"\bdr\.", "doctor", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bmr\.", "mister", t, flags=re.IGNORECASE)
+    t = re.sub(r"\bmrs\.", "missus", t, flags=re.IGNORECASE)
+    t = re.sub(
+        r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)",
+        lambda m: f"{_en_int_to_words(int(m.group(1)))} {_en_int_to_words(int(m.group(2))) if int(m.group(2)) > 0 else 'o clock'}",
+        t,
+    )
+
+    # Expand grouped/spaced/hyphenated phone numbers (+91 98765 43210, 987-654-3210) digit-by-digit
+    def _en_grouped_phone(m: re.Match[str]) -> str:
+        prefix = m.group(1) or ""
+        body = m.group(2)
+        if re.fullmatch(r"\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}", body.strip()):
+            return m.group(0)
+        digits = re.sub(r"\D", "", body)
+        if len(digits) < 7 or len(digits) > 12:
+            return m.group(0)
+        words = [_EN_ONES[int(d)] for d in digits]
+        rendered = f"{' '.join(words[:5])}, {' '.join(words[5:])}" if len(words) == 10 else " ".join(words)
+        return f"plus nine one, {rendered}" if prefix else rendered
+
+    t = re.sub(r"(?<!\d)(\+91[\s\-]*)?(\d{3,5}(?:[\s\-]+\d{2,5}){1,3})(?!\d)", _en_grouped_phone, t)
+
+    def _en_num(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if "." in tok:
+            a, b = tok.split(".", 1)
+            return f"{_en_int_to_words(int(a))} point {' '.join(_EN_ONES[int(d)] for d in b)}"
+        if len(tok) >= 7 or (len(tok) > 1 and tok.startswith("0")):
+            words = [_EN_ONES[int(d)] for d in tok]
+            if len(words) == 10:
+                return f"{' '.join(words[:5])}, {' '.join(words[5:])}"
+            return " ".join(words)
+        return _en_int_to_words(int(tok))
+
+    t = re.sub(r"(?<!\d)\d+(?:\.\d+)?(?!\d)", _en_num, t)
+    t = t.replace("–", " ").replace("—", ", ").replace("…", ".").replace(";", ",").replace(":", ",")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
 
 
 def _apply_dc_blocker_1pole(
@@ -550,7 +816,7 @@ def _apply_dc_blocker_1pole(
     r: float = 0.9965,
     state: Tuple[float, float] = (0.0, 0.0),
 ) -> Tuple[np.ndarray, Tuple[float, float]]:
-    """Causal 1-pole DC blocking filter (fc ≈ 13.3 Hz @ 24 kHz)."""
+    """Ninada causal 1-pole DC blocking filter (fc ≈ 13.3 Hz @ 24 kHz)."""
     arr = np.asarray(pcm, dtype=np.float32)
     if arr.size == 0:
         return arr, state
@@ -561,16 +827,6 @@ def _apply_dc_blocker_1pole(
     filtered, _ = lfilter(b, a, arr, zi=zi)
     out = np.asarray(filtered, dtype=np.float32)
     return out, (float(arr[-1]), float(out[-1]))
-
-
-def _ensure_indic_tiny_importable(model_dir: Path) -> bool:
-    """Add `model_dir` to sys.path so the bundled `indic_tiny_tts` package imports cleanly."""
-    if not (model_dir / "indic_tiny_tts" / "__init__.py").is_file():
-        return False
-    dir_str = str(model_dir.resolve())
-    if dir_str not in sys.path:
-        sys.path.insert(0, dir_str)
-    return True
 
 
 @dataclass
@@ -585,13 +841,13 @@ class TTSResult:
 
 
 class TTSServiceError(RuntimeError):
-    """Raised when sulabhkatiyar/indic-tiny-tts-tamil ONNX cannot load or synthesize speech."""
+    """Raised when gnumanth/ninada ONNX cannot load or synthesize speech."""
 
 
-class IndicTinyTamilTTSService:
-    """Local ONNX Runtime Indic Tiny TTS Tamil (24 kHz Matcha-TTS + Vocos) neural TTS service."""
+class NinadaTTSService:
+    """Local ONNX Runtime Ninada v5.1.2 24 kHz Tamil & Indian English neural TTS service."""
 
-    MODEL_ID = "indic_tiny_tts"
+    MODEL_ID = "ninada_tts"
 
     def __init__(
         self,
@@ -602,15 +858,14 @@ class IndicTinyTamilTTSService:
         self.model_manager = model_manager or get_model_manager()
         self._lock = threading.RLock()
 
-        self._engine: Optional[Any] = None  # TinyTTSOnnx instance
-        self._textnorm_mod: Optional[Any] = None
-        self._vocab_chars: Optional[set] = None
+        self._vocabs: Optional[Dict[str, Any]] = None
+        self._sessions: Dict[Tuple[str, str, str], ort.InferenceSession] = {}
         self._sample_rate: int = 24000
         self._model_dir: Optional[Path] = None
 
     @property
     def is_loaded(self) -> bool:
-        return self._engine is not None
+        return self._vocabs is not None and len(self._sessions) > 0
 
     @property
     def sample_rate(self) -> int:
@@ -628,25 +883,38 @@ class IndicTinyTamilTTSService:
         opts.enable_cpu_mem_arena = not self.settings.low_memory_mode
         return opts
 
-    def _ensure_textnorm_ready(self) -> bool:
-        """Lazily load `indic_tiny_tts.textnorm` + vocab even if ONNX sessions are not yet loaded."""
-        if self._textnorm_mod is not None and self._vocab_chars is not None:
-            return True
-        model_dir = self._model_dir or self.model_manager.get_model_dir(self.MODEL_ID)
-        if not _ensure_indic_tiny_importable(model_dir):
-            return False
-        try:
-            from indic_tiny_tts import textnorm as tn  # type: ignore[import-not-found]
-            cfg_path = model_dir / "config.json"
-            if cfg_path.is_file():
-                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                self._vocab_chars = tn.vocab_of(cfg["vocab"]["symbols"])
-            self._textnorm_mod = tn
-            self._model_dir = model_dir
-            return True
-        except Exception as exc:
-            logger.debug("Could not lazily initialize indic_tiny_tts.textnorm: %s", exc)
-            return False
+    def _resolve_onnx_path(self, lang: str, voice: str, tier: str) -> Optional[Path]:
+        assert self._model_dir is not None
+        fname = f"{lang}_female.onnx" if voice == "female" else f"{lang}.onnx"
+        candidates: List[Path] = []
+        if tier == "mobile":
+            candidates.append(self._model_dir / "onnx_mobile" / fname)
+        candidates.append(self._model_dir / "onnx" / fname)
+        if voice == "male":
+            if tier == "mobile":
+                candidates.append(self._model_dir / "onnx_mobile" / f"{lang}_female.onnx")
+            candidates.append(self._model_dir / "onnx" / f"{lang}_female.onnx")
+        for p in candidates:
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+        return None
+
+    def _get_session(self, lang: str, voice: str, tier: str) -> ort.InferenceSession:
+        key = (lang, voice, tier)
+        if key in self._sessions:
+            return self._sessions[key]
+        onnx_path = self._resolve_onnx_path(lang, voice, tier)
+        if onnx_path is None:
+            raise TTSServiceError(
+                f"Ninada ONNX model for lang={lang!r}, voice={voice!r}, tier={tier!r} not found in {self._model_dir}."
+            )
+        sess = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=self._build_session_options(),
+            providers=["CPUExecutionProvider"],
+        )
+        self._sessions[key] = sess
+        return sess
 
     def load(self, download_if_missing: bool = True) -> None:
         with self._lock:
@@ -659,7 +927,7 @@ class IndicTinyTamilTTSService:
                     self.model_manager.ensure_downloaded(self.MODEL_ID)
                 else:
                     raise TTSServiceError(
-                        f"Indic Tiny TTS Tamil ONNX files missing: {missing}. Download the model first."
+                        f"Ninada v5.1.2 ONNX files missing: {missing}. Download the model first."
                     )
 
             model_dir = self.model_manager.get_model_dir(self.MODEL_ID)
@@ -673,66 +941,26 @@ class IndicTinyTamilTTSService:
 
             t0 = time.perf_counter()
             try:
-                if not _ensure_indic_tiny_importable(model_dir):
-                    raise TTSServiceError(
-                        f"Bundled indic_tiny_tts package not found in {model_dir}. Re-download the model."
-                    )
+                voc_data = json.loads((model_dir / "vocabs.json").read_text(encoding="utf-8"))
+                self._vocabs = voc_data["languages"]
+                self._sample_rate = int(voc_data.get("sample_rate", self.settings.tts_sample_rate))
 
-                from indic_tiny_tts import textnorm as tn  # type: ignore[import-not-found]
-                from indic_tiny_tts.export.onnx_infer import GRAPHS, ONNX_DIR, TinyTTSOnnx  # type: ignore[import-not-found]
-                from indic_tiny_tts.frontend.tokenizer import Tokenizer  # type: ignore[import-not-found]
+                default_voice, default_tier, _, _ = self._resolve_voice_and_tier(None, None)
+                if self._resolve_onnx_path("ta", default_voice, default_tier) is None:
+                    default_tier = "studio"
 
-                # Construct TinyTTSOnnx without double-loading sessions, using our tuned ORT SessionOptions
-                cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-                manifest = json.loads((model_dir / ONNX_DIR / "onnx_manifest.json").read_text(encoding="utf-8"))
+                # Preload Tamil + Indian English sessions for instant bilingual switching
+                self._get_session("ta", default_voice, default_tier)
+                if self._resolve_onnx_path("en", default_voice, default_tier) is not None:
+                    self._get_session("en", default_voice, default_tier)
 
-                engine = TinyTTSOnnx.__new__(TinyTTSOnnx)
-                engine.config = cfg
-                engine.manifest = manifest
-                engine.lang = cfg["language"]
-                engine.sample_rate = int(cfg["sample_rate"])
-                engine.voices = dict(cfg["voices"])
-                engine.default_voice = cfg.get("default_voice", next(iter(engine.voices)))
-                engine.tokenizer = Tokenizer.from_dict(cfg["vocab"])
-                syn = cfg.get("synthesis", {})
-                engine.n_timesteps = int(syn.get("n_timesteps", 4))
-                engine.temperature = float(syn.get("temperature", 0.667))
-                engine.length_scale = dict(syn.get("length_scale", {}))
-                engine.style = syn.get("style", "read")
-                engine.pause_s = float(syn.get("sentence_pause_s", 0.15))
-                engine.mel_mean, engine.mel_std = (np.float32(x) for x in cfg["mel_stats"])
-                head = cfg["vocoder"]["head"]
-                engine.n_fft = int(head["n_fft"])
-                engine.hop = int(head["hop_length"])
-                engine.padding = head.get("padding", "center")
-                engine.frame_multiple = int(manifest["frame_multiple"])
-                engine.max_tokens = int(manifest["max_tokens"])
-                engine.ids = cfg["ids"]
-
-                so = self._build_session_options()
-                engine.threads = so.intra_op_num_threads
-                engine.sessions = {
-                    g: ort.InferenceSession(
-                        str(model_dir / ONNX_DIR / f"{g}.onnx"),
-                        sess_options=so,
-                        providers=["CPUExecutionProvider"],
-                    )
-                    for g in GRAPHS
-                }
-
-                self._engine = engine
-                self._textnorm_mod = tn
-                self._vocab_chars = tn.vocab_of(engine.tokenizer.symbols)
-                self._sample_rate = int(engine.sample_rate)
-
-                default_voice, default_steps, _, _ = self._resolve_voice_and_steps(None, None)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 logger.info(
-                    "Loaded sulabhkatiyar/indic-tiny-tts-tamil ONNX (voice=%s, ode_steps=%d, sr=%d, graphs=%d) in %.1f ms",
+                    "Loaded gnumanth/ninada v5.1.2 (voice=%s, tier=%s, sr=%d, sessions=%d) in %.1f ms",
                     default_voice,
-                    default_steps,
+                    default_tier,
                     self._sample_rate,
-                    len(engine.sessions),
+                    len(self._sessions),
                     elapsed_ms,
                 )
                 self.model_manager.set_runtime_state(
@@ -743,22 +971,22 @@ class IndicTinyTamilTTSService:
                     extra={
                         "sample_rate": self._sample_rate,
                         "default_voice": default_voice,
-                        "default_ode_steps": default_steps,
-                        "voices": sorted(engine.voices.keys()),
+                        "default_tier": default_tier,
+                        "languages_loaded": sorted({k[0] for k in self._sessions}),
                         "load_time_ms": round(elapsed_ms, 2),
                         "execution_provider": "CPUExecutionProvider",
                     },
                 )
             except MemoryError as exc:
                 self._clear_sessions()
-                msg = "Out of memory while loading Indic Tiny TTS Tamil ONNX model."
+                msg = "Out of memory while loading Ninada v5.1.2 ONNX model."
                 self.model_manager.set_runtime_state(
                     self.MODEL_ID, status=ModelStatus.ERROR, loaded_in_memory=False, error=msg
                 )
                 raise TTSServiceError(msg) from exc
             except Exception as exc:
                 self._clear_sessions()
-                msg = f"Failed to load sulabhkatiyar/indic-tiny-tts-tamil ONNX model: {exc}"
+                msg = f"Failed to load gnumanth/ninada v5.1.2 ONNX model: {exc}"
                 logger.exception(msg)
                 self.model_manager.set_runtime_state(
                     self.MODEL_ID, status=ModelStatus.ERROR, loaded_in_memory=False, error=msg
@@ -766,16 +994,15 @@ class IndicTinyTamilTTSService:
                 raise TTSServiceError(msg) from exc
 
     def _clear_sessions(self) -> None:
-        if self._engine is not None and hasattr(self._engine, "sessions"):
-            self._engine.sessions.clear()
-        self._engine = None
+        self._sessions.clear()
+        self._vocabs = None
 
     def unload(self) -> None:
         with self._lock:
-            if self.is_loaded:
+            if self.is_loaded or self._sessions:
                 self._clear_sessions()
                 gc.collect()
-                logger.info("Unloaded Indic Tiny TTS Tamil ONNX models from memory.")
+                logger.info("Unloaded Ninada v5.1.2 ONNX models from memory.")
             ok, _, _ = self.model_manager.verify_files(self.MODEL_ID)
             self.model_manager.set_runtime_state(
                 self.MODEL_ID,
@@ -784,33 +1011,18 @@ class IndicTinyTamilTTSService:
                 error=None,
             )
 
-    def _transliterate_en_token_to_ta(self, word: str) -> str:
-        """Convert a single ASCII English token into Tamil script using overrides + indic_tiny_tts transliterator."""
-        low = word.lower()
-        if low in _INDIC_TINY_EN_OVERRIDES:
-            return _INDIC_TINY_EN_OVERRIDES[low]
-        if self._engine is not None:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                out = self._engine.normalize(word).strip()
-                if out and re.search(r"[\u0B80-\u0BFF]", out):
-                    return out
-        elif self._ensure_textnorm_ready() and self._textnorm_mod is not None:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                res = self._textnorm_mod.normalize_for_inference(
-                    word, "ta", latin="read", reading="translit"
-                )
-                out = res.text.strip()
-                if self._vocab_chars is not None:
-                    out, _ = self._textnorm_mod.fit_vocab(out, self._vocab_chars)
-                out = out.strip()
-                if out and re.search(r"[\u0B80-\u0BFF]", out):
-                    return out
-        return _replace_latin_match(re.match(r".*", word))  # type: ignore[arg-type]
+    @staticmethod
+    def _detect_clause_lang(text: str) -> str:
+        """Route pure-English clauses to Ninada `en` and Tamil/Tanglish clauses to Ninada `ta`."""
+        has_tamil = any("\u0B80" <= ch <= "\u0BFF" for ch in text)
+        if has_tamil:
+            return "ta"
+        latin_count = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+        return "en" if latin_count >= 2 else "ta"
 
-    def _preprocess_english_and_numbers(self, text: str, *, phone_lang: str = "en") -> str:
-        """Prepare Tamil, Tanglish, or pure-English text for crisp English numbers, words & Tamil sandhi."""
+    @staticmethod
+    def _preprocess_tamil_tanglish(text: str, *, phone_lang: str = "en") -> str:
+        """Prepare Tamil & casual Tanglish text with English numbers, Tamil sandhi fusion & crisp English phonetics."""
         if not text:
             return ""
         s = unicodedata.normalize("NFC", text).strip()
@@ -822,38 +1034,35 @@ class IndicTinyTamilTTSService:
         s = re.sub(r"\bms\.?\s+", "மிஸ் ", s, flags=re.IGNORECASE)
         s = expand_initials_for_tamil_tts(s)
 
-        # 2. Expand symbols cleanly into English words
+        # 2. Expand symbols cleanly
         s = s.replace("&", " அண்ட் ").replace("—", ", ").replace("–", ", ")
 
-        # 3. Expand ALL numbers into English pronunciation (phones, ages, dates, times, decimals, %)
-        #    while preserving hyphen-attached Tamil suffixes (e.g., 'December 15-ல', '8 AM-ல', '10:30 AM-க்கு')
-        s = expand_numbers_to_english_for_indic_tts(s, phone_lang=phone_lang)
+        # 3. Expand ALL numbers into Ninada-calibrated English speech (phones, ages, dates, times, decimals, %)
+        #    while preserving hyphen-attached Tamil suffixes ('December 15-ல', '8 AM-ல', '10:30 AM-க்கு')
+        s = expand_numbers_to_english_for_ninada(s, phone_lang=phone_lang)
         s = re.sub(r"\s+-([\u0B80-\u0BFF]+)", r"-\1", s)
         s = re.sub(r"\s*\|\s*", ", ", s)
 
         # 4. Morphologically fuse EVERY '<EnglishOrTamilStem>-<TamilSuffix>' using Tamil sandhi (புணர்ச்சி)
         #    so 'update-க்கு' -> 'அப்டேட்டுக்கு', 'available-ஆ' -> 'அவைலபிளா', 'OK-ங்க' -> 'ஓகேங்க',
-        #    'date-ல' -> 'டேட்ல', 'slow-ஆ' -> 'ஸ்லோவா', 'ராகுல்-க்கு' -> 'ராகுலுக்கு'!
+        #    'date-ல' -> 'டேட்ல', 'slow-ஆ' -> 'ஸ்லோவா', 'ராகுல்-க்கு' -> 'ராகுலுக்கு'
         def _fuse_hyphen_suffix(match: re.Match[str]) -> str:
             raw_stem = match.group(1)
             ta_suffix = match.group(2)
-            if re.fullmatch(r"[A-Za-z]+", raw_stem):
-                stem_ta = self._transliterate_en_token_to_ta(raw_stem)
-            else:
-                stem_ta = raw_stem
+            stem_ta = (
+                _transliterate_en_token_for_ninada(raw_stem)
+                if re.fullmatch(r"[A-Za-z]+", raw_stem)
+                else raw_stem
+            )
             return fuse_tamil_sandhi(stem_ta, ta_suffix)
 
         s = _HYPHEN_TAMIL_SUFFIX_RE.sub(_fuse_hyphen_suffix, s)
 
-        # 5. Apply curated English pronunciation overrides for standalone English words
-        def _override_en(match: re.Match[str]) -> str:
-            raw = match.group(1)
-            low = raw.lower()
-            if low in _INDIC_TINY_EN_OVERRIDES:
-                return _INDIC_TINY_EN_OVERRIDES[low]
-            return raw
+        # 5. Transliterate remaining standalone English words cleanly using curated lexicon + phonetic fallback
+        s = _EN_WORD_RE.sub(lambda m: _transliterate_en_token_for_ninada(m.group(1)), s)
 
-        s = _EN_WORD_RE.sub(_override_en, s)
+        # 6. Anti-slur spacing for specific Ninada consonant transitions ('டிஜிட் ஃபோன்' -> 'டிஜிட், ஃபோன்')
+        s = re.sub(r"(டிஜிட்)\s+(ஃபோன்|போன்)", r"\1, \2", s)
 
         # Clean stray whitespace/commas
         s = re.sub(r"\s*,\s*", ", ", s)
@@ -862,65 +1071,60 @@ class IndicTinyTamilTTSService:
         return s
 
     def normalize_clause(self, text: str, *, lang: Optional[str] = None, phone_lang: str = "en") -> str:
-        """Prepare Tamil, Tanglish, or English text for Indic Tiny TTS Tamil's character tokenizer.
-
-        Guarantees:
-          - Numbers are pronounced in English by default (`phone_lang="en"`).
-          - English words are rendered via curated overrides + `indic_tiny_tts`'s native `latin-read-1.5`
-            transliterator so every character matches `indic-tiny-tts-tamil`'s trained Tamil vocabulary.
-        """
-        _ = lang
+        """Prepare Tamil, Tanglish, or pure-English text for Ninada v5.1.2 character tokenizer."""
         if not text:
             return ""
-        pre = self._preprocess_english_and_numbers(text, phone_lang=phone_lang)
-        if not pre:
-            return ""
+        use_lang = lang or self._detect_clause_lang(text)
+        if use_lang == "en":
+            s = _normalize_english_clause(text)
+            s = re.sub(r"[^A-Za-z0-9.,!?;:'\- ]+", " ", s)
+            s = re.sub(r"\s+", " ", s).strip()
+            return s if re.search(r"[A-Za-z]", s) else ""
 
-        if self._engine is not None:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                out = self._engine.normalize(pre)
-        elif self._ensure_textnorm_ready() and self._textnorm_mod is not None:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                res = self._textnorm_mod.normalize_for_inference(
-                    pre, "ta", latin="read", reading="translit"
-                )
-                out = res.text
-                if self._vocab_chars is not None:
-                    out, _ = self._textnorm_mod.fit_vocab(out, self._vocab_chars)
-        else:
-            # Pure fallback if model_cache files are absent
-            out = re.sub(r"[A-Za-z]+(?:['’][A-Za-z]+)?", _replace_latin_match, pre)
-            out = "".join(
-                ch for ch in out if ("\u0B80" <= ch <= "\u0BFF") or ch in " ,.!?;:-"
-            )
-
-        out = re.sub(r"\s*,\s*", ", ", out)
-        out = re.sub(r",{2,}", ",", out)
-        out = re.sub(r"\s+", " ", out).strip(" ,")
-        if not re.search(r"[\u0B80-\u0BFF]", out):
+        s = self._preprocess_tamil_tanglish(text, phone_lang=phone_lang)
+        # Ninada Tamil vocab mapping (preserve natural commas & Tamil Unicode incl. Aytham `ஃ`)
+        s = s.replace("\u0bd0", "ஓம்").replace("\u0bb6", "ஸ")
+        s = re.sub(r"[?!।…]+", " ", s)
+        s = re.sub(r"[.;:|—–()\[\]{}\"'“”‘’/\\\-]+", " ", s)
+        s = "".join(ch for ch in s if ("\u0B80" <= ch <= "\u0BFF") or ch in (" ", ","))
+        s = re.sub(r"\s*,\s*", ", ", s)
+        s = re.sub(r",{2,}", ",", s)
+        s = re.sub(r"\s+", " ", s).strip(" ,")
+        if not re.search(r"[\u0B80-\u0BFF]", s):
             return ""
-        return out
+        return s
 
     def split_into_tts_clauses(
         self,
         text: str,
         *,
-        max_clause_chars: int = 160,
+        max_clause_chars: int = 150,
         phone_lang: str = "en",
     ) -> List[Tuple[str, float, str]]:
-        """Split text into `(normalized_clause, pause_after_s, 'ta')` tuples for smooth streaming."""
+        """Split text into `(normalized_clause, pause_after_s, lang)` tuples for smooth Ninada streaming.
+
+        Routes pure English utterances to Ninada's Indian English specialist (`en_female` / `en`)
+        and keeps all clauses of Tamil/Tanglish utterances in one consistent Tamil voice (`ta_female` / `ta`).
+        """
         if not text or not text.strip():
             return []
 
-        # Pre-expand initials, numbers (in English!), and curated English words BEFORE sentence splitting
-        # so initials ('V. பானு', 'Dr. S. Kumar') and decimals ('98.6') never split prematurely on '.'.
-        pre = self._preprocess_english_and_numbers(text.strip(), phone_lang=phone_lang)
-        if not pre:
-            return []
+        stripped = text.strip()
+        utterance_lang = self._detect_clause_lang(stripped)
+        if utterance_lang == "en":
+            parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", stripped) if p.strip()]
+            out_en: List[Tuple[str, float, str]] = []
+            for p in parts:
+                norm = self.normalize_clause(p, lang="en", phone_lang=phone_lang)
+                if norm:
+                    out_en.append((norm, 0.16, "en"))
+            return out_en
 
-        tokens = re.split(r"([.?!।]+|\n+)", pre)
+        # Pre-expand initials, English numbers, sandhi suffixes & English words BEFORE sentence splitting
+        # so initials ('V. பானு', 'Dr. S. Kumar') and decimals ('98.6') never split prematurely on '.'.
+        expanded = self._preprocess_tamil_tanglish(stripped, phone_lang=phone_lang)
+        tokens = re.split(r"([.?!।]+|\n+)", expanded)
+
         raw_segments: List[Tuple[str, float]] = []
         i = 0
         while i < len(tokens):
@@ -929,25 +1133,14 @@ class IndicTinyTamilTTSService:
             i += 2
             if not seg:
                 continue
-            # Keep sentence-ending punctuation (?, !, .) on the segment so Matcha gets natural intonation!
-            punct = ""
-            if "?" in delim:
-                punct = "?"
-            elif "!" in delim:
-                punct = "!"
-            elif "." in delim or "।" in delim:
-                punct = "."
-            pause_s = 0.16 if delim else 0.0
-            full_seg = f"{seg}{punct}" if punct else seg
-            if len(full_seg) <= max_clause_chars:
-                raw_segments.append((full_seg, pause_s))
+            pause_s = 0.18 if delim else 0.0
+            if len(seg) <= max_clause_chars:
+                raw_segments.append((seg, pause_s))
             else:
                 sub_clauses = split_into_prosody_clauses(seg, max_chars=max_clause_chars)
                 for j, (sub, sub_pause) in enumerate(sub_clauses):
-                    is_last = j == len(sub_clauses) - 1
-                    sub_text = f"{sub}{punct}" if (is_last and punct) else sub
-                    p = pause_s if is_last else min(sub_pause, 0.12)
-                    raw_segments.append((sub_text, p))
+                    p = pause_s if j == len(sub_clauses) - 1 else min(sub_pause, 0.12)
+                    raw_segments.append((sub, p))
 
         normalized: List[Tuple[str, float, str]] = []
         for seg, pause_s in raw_segments:
@@ -956,16 +1149,42 @@ class IndicTinyTamilTTSService:
                 normalized.append((norm, pause_s, "ta"))
         return normalized
 
+    def _encode_ninada_ids(self, cleaned_clause: str, lang: str) -> np.ndarray:
+        assert self._vocabs is not None
+        spec = self._vocabs[lang]
+        c2i: Dict[str, int] = spec["char_to_id"]
+        blank_id = int(spec["blank_id"])
+
+        t = cleaned_clause.strip()
+        if lang == "en":
+            t = t.lower()
+            if not t.endswith((".", "?", "!")):
+                t = t + "."
+        else:
+            # Official Ninada v5.1.2 Studio Tamil sentence terminator (" . .") for crisp natural cadence
+            stem = re.sub(r"[.,!?;\s]+$", "", t).strip()
+            t = f"{stem} . ." if stem else t
+
+        ids: List[int] = [blank_id]
+        for ch in t:
+            cid = c2i.get(ch)
+            if cid is not None:
+                ids.append(int(cid))
+                ids.append(blank_id)
+        if len(ids) <= 1:
+            ids.extend([int(c2i.get(" ", spec.get("pad_id", 0))), blank_id])
+        return np.array([ids], dtype=np.int64)
+
     @staticmethod
     def _compress_internal_pauses(
         wav: np.ndarray,
         sample_rate: int,
         *,
-        max_pause_s: float = 0.26,
+        max_pause_s: float = 0.24,
         keep_pause_s: float = 0.16,
         rms_thresh: float = 0.008,
     ) -> np.ndarray:
-        """Shorten overly long internal dead-air pauses (>260 ms) into calm ~160 ms human breaths."""
+        """Shorten overly long internal dead-air pauses (>240 ms) into calm ~160 ms human breaths."""
         win = max(1, int(sample_rate * 0.015))
         n_frames = wav.size // win
         if n_frames < 8:
@@ -1014,14 +1233,14 @@ class IndicTinyTamilTTSService:
 
     @staticmethod
     def _polish_waveform(wav: np.ndarray, sample_rate: int) -> np.ndarray:
-        """Apply DC blocker, trim leading/trailing dead air, normalize loudness, and fade edges smoothly."""
+        """Apply Ninada DC blocker, trim leading/trailing dead air, normalize loudness, and fade edges smoothly."""
         w = np.asarray(wav, dtype=np.float32).reshape(-1)
         if w.size < 64:
             return w
 
         w, _ = _apply_dc_blocker_1pole(w, r=0.9965)
 
-        nz = np.where(np.abs(w) > 0.004)[0]
+        nz = np.where(np.abs(w) > 0.006)[0]
         if nz.size > 256:
             pad_lead = int(sample_rate * 0.010)
             pad_trail = int(sample_rate * 0.020)
@@ -1029,14 +1248,13 @@ class IndicTinyTamilTTSService:
             end = min(w.size, int(nz[-1]) + pad_trail)
             w = w[start:end]
 
-        active = w[np.abs(w) > 0.004]
+        active = w[np.abs(w) > 0.005]
         rms = float(np.sqrt(np.mean(np.square(active if active.size > 64 else w))))
         if rms > 1e-4:
-            # Indic Tiny TTS female raw output averages ~0.035 RMS (male ~0.087) -> bring cleanly to ~0.22 RMS
-            gain = min(8.0, 0.22 / rms)
+            gain = min(5.0, 0.24 / rms)
             w = w * gain
 
-        w = IndicTinyTamilTTSService._compress_internal_pauses(w, sample_rate)
+        w = NinadaTTSService._compress_internal_pauses(w, sample_rate)
 
         thresh = 0.78
         ceiling = 0.96
@@ -1058,54 +1276,36 @@ class IndicTinyTamilTTSService:
             w[-fade_out_len:] *= 0.5 * (1.0 + np.cos(t_out))
         return np.ascontiguousarray(w, dtype=np.float32)
 
-    def _resolve_voice_and_steps(
+    def _resolve_voice_and_tier(
         self,
         speaker_id: Optional[int],
         emotion_id: Optional[int],
-    ) -> Tuple[str, int, int, int]:
+    ) -> Tuple[str, str, int, int]:
         live = reload_env_settings()
         sid_val = live.tts_speaker_id if speaker_id is None else int(speaker_id)
         voice = "male" if sid_val == 1 else "female"
         emo_val = live.tts_emotion_id if emotion_id is None else int(emotion_id)
-        # 0 = Fast 4-step Euler ODE (~16x RT); 1 = Studio 8-step Euler ODE (~12x RT, default)
-        ode_steps = 8 if (emo_val >= 1 and not self.settings.low_memory_mode) else 4
-        return voice, ode_steps, sid_val, emo_val
+        # 0 = Fast Mobile iSTFTNet; 1 = Studio HiFi-GAN v1 (default)
+        tier = "studio" if (emo_val >= 1 and not self.settings.low_memory_mode) else "mobile"
+        return voice, tier, sid_val, emo_val
 
     def _synthesize_single_clause(
         self,
         cleaned_clause: str,
         *,
+        lang: str,
         voice: str,
-        ode_steps: int,
+        tier: str,
         length_scale: float,
     ) -> np.ndarray:
-        assert self._engine is not None
-        engine = self._engine
-        engine.n_timesteps = int(ode_steps)
-        spk = engine.voices[voice]
-        eff_ls = _effective_clause_length_scale(cleaned_clause, float(length_scale))
-        calibrated_ls = float(engine.length_scale.get(spk, 1.0)) * eff_ls
-
-        rng = np.random.default_rng()
-        noise = lambda shape: rng.standard_normal(shape, dtype=np.float32)  # noqa: E731
-
-        # Already normalized by `normalize_clause`, so tokenize & run Matcha + Vocos directly
-        chunks = engine._chunks(cleaned_clause)
-        if not chunks:
-            return np.zeros(0, dtype=np.float32)
-
-        pieces: List[np.ndarray] = []
-        sub_pause = np.zeros(int(engine.pause_s * engine.sample_rate), dtype=np.float32)
-        for ch in chunks:
-            ids = engine._ids(ch)
-            out = engine.acoustic(ids, spk, calibrated_ls, noise)
-            if out["mel_length"] < 2:
-                continue
-            wav = np.clip(engine.vocode(out["mel"]), -1.0, 1.0).astype(np.float32)
-            if pieces:
-                pieces.append(sub_pause)
-            pieces.append(wav)
-        return np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+        sess = self._get_session(lang, voice, tier)
+        input_ids = self._encode_ninada_ids(cleaned_clause, lang)
+        eff_ls = _effective_clause_length_scale(cleaned_clause, float(length_scale), lang)
+        noise = 0.56 if lang == "en" else 0.35
+        noise_dp = 0.616 if lang == "en" else 0.0
+        scales = np.array([eff_ls, noise, noise_dp], dtype=np.float32)
+        wav_out = sess.run(None, {"input_ids": input_ids, "scales": scales})[0]
+        return np.asarray(wav_out, dtype=np.float32).reshape(-1)
 
     def synthesize_waveform_stream(
         self,
@@ -1119,11 +1319,7 @@ class IndicTinyTamilTTSService:
         phone_lang: str = "en",
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Iterator[Tuple[np.ndarray, int, float]]:
-        """Stream 24 kHz float32 audio slices clause-by-clause using Indic Tiny TTS Tamil ONNX.
-
-        Generates speech at ~0.06-0.08x RTF (~12-16x faster than real-time on CPU), so each
-        clause completes in ~80-300 ms and streams in smooth ~480 ms slices over WebRTC.
-        """
+        """Stream 24 kHz float32 audio slices clause-by-clause using Ninada v5.1.2 ONNX."""
         _ = (chunk_frames, first_chunk_frames)
         if not text or not text.strip():
             raise TTSServiceError("Cannot synthesize empty text.")
@@ -1131,26 +1327,26 @@ class IndicTinyTamilTTSService:
         live = reload_env_settings()
         ls = float(length_scale) if length_scale is not None else float(live.tts_length_scale)
         ls = max(0.55, min(1.8, ls))
-        voice, ode_steps, _, _ = self._resolve_voice_and_steps(speaker_id, emotion_id)
+        voice, tier, _, _ = self._resolve_voice_and_tier(speaker_id, emotion_id)
 
         with self._lock:
             if not self.is_loaded:
                 self.load(download_if_missing=True)
 
-            clauses = self.split_into_tts_clauses(text.strip(), max_clause_chars=160, phone_lang=phone_lang)
+            clauses = self.split_into_tts_clauses(text.strip(), max_clause_chars=150, phone_lang=phone_lang)
             if not clauses:
                 raise TTSServiceError("Input text contains no synthesizable characters after normalization.")
 
-            # Slice waveforms into ~0.48s WebRTC chunks so the DataChannel stays well under 64 KB
             slice_samples = int(self._sample_rate * 0.48)
-            for idx, (clause_text, pause_s, _lang) in enumerate(clauses):
+            for idx, (clause_text, pause_s, lang) in enumerate(clauses):
                 if cancel_check is not None and cancel_check():
                     return
                 t0 = time.perf_counter()
                 raw_wav = self._synthesize_single_clause(
                     clause_text,
+                    lang=lang,
                     voice=voice,
-                    ode_steps=ode_steps,
+                    tier=tier,
                     length_scale=ls,
                 )
                 if raw_wav.size < 64:
@@ -1186,7 +1382,7 @@ class IndicTinyTamilTTSService:
         phone_lang: str = "en",
         is_continuation: bool = False,
     ) -> Tuple[np.ndarray, int, float, str]:
-        """Generate 24 kHz float32 Tamil / Tanglish / English speech waveform via Indic Tiny TTS Tamil ONNX."""
+        """Generate 24 kHz float32 Tamil / Tanglish / Indian English speech waveform via Ninada v5.1.2 ONNX."""
         if not text or not text.strip():
             raise TTSServiceError("Cannot synthesize empty text.")
 
@@ -1194,7 +1390,7 @@ class IndicTinyTamilTTSService:
         live = reload_env_settings()
         ls = float(length_scale) if length_scale is not None else float(live.tts_length_scale)
         ls = max(0.55, min(1.8, ls))
-        voice, ode_steps, _, _ = self._resolve_voice_and_steps(speaker_id, emotion_id)
+        voice, tier, _, _ = self._resolve_voice_and_tier(speaker_id, emotion_id)
 
         with self._lock:
             if not self.is_loaded:
@@ -1202,7 +1398,7 @@ class IndicTinyTamilTTSService:
 
             stripped_input = text.strip()
             normalized_clauses = self.split_into_tts_clauses(
-                stripped_input, max_clause_chars=160, phone_lang=phone_lang
+                stripped_input, max_clause_chars=150, phone_lang=phone_lang
             )
             if not normalized_clauses:
                 raise TTSServiceError(
@@ -1212,11 +1408,12 @@ class IndicTinyTamilTTSService:
             t0 = time.perf_counter()
             audio_segments: List[np.ndarray] = []
             try:
-                for idx, (clause_text, pause_s, _lang) in enumerate(normalized_clauses):
+                for idx, (clause_text, pause_s, lang) in enumerate(normalized_clauses):
                     wav = self._synthesize_single_clause(
                         clause_text,
+                        lang=lang,
                         voice=voice,
-                        ode_steps=ode_steps,
+                        tier=tier,
                         length_scale=ls,
                     )
                     if wav.size < 64:
@@ -1230,16 +1427,16 @@ class IndicTinyTamilTTSService:
             except MemoryError as exc:
                 self.unload()
                 raise TTSServiceError(
-                    "Out of memory during Indic Tiny TTS synthesis. Enable Low-Memory Mode."
+                    "Out of memory during Ninada TTS synthesis. Enable Low-Memory Mode."
                 ) from exc
             except Exception as exc:
-                raise TTSServiceError(f"Indic Tiny TTS ONNX inference failed: {exc}") from exc
+                raise TTSServiceError(f"Ninada ONNX inference failed: {exc}") from exc
             finally:
                 if should_unload:
                     self.unload()
 
             if not audio_segments:
-                raise TTSServiceError("Indic Tiny TTS produced empty audio output.")
+                raise TTSServiceError("Ninada TTS produced empty audio output.")
 
             lead_pause_s = 0.005 if is_continuation else 0.010
             trail_pause_s = 0.070 if stripped_input.endswith((".", "?", "!", "।")) else 0.020
@@ -1262,7 +1459,7 @@ class IndicTinyTamilTTSService:
         phone_lang: str = "en",
         is_continuation: bool = False,
     ) -> TTSResult:
-        _, _, sid_val, emo_val = self._resolve_voice_and_steps(speaker_id, emotion_id)
+        _, _, sid_val, emo_val = self._resolve_voice_and_tier(speaker_id, emotion_id)
         waveform, sr, gen_ms, normalized = self.synthesize_waveform(
             text,
             unload_after=unload_after,
@@ -1286,18 +1483,18 @@ class IndicTinyTamilTTSService:
 
 
 # Backwards-compatible aliases for tests & imports
-NinadaTTSService = IndicTinyTamilTTSService
-PocketTamilTTSService = IndicTinyTamilTTSService
-RasaTamilTTSService = IndicTinyTamilTTSService
-MmsTamilTTSService = IndicTinyTamilTTSService
-RASA_SPEAKER_PRESETS = INDIC_TINY_VOICE_PRESETS
-RASA_EMOTION_PRESETS = INDIC_TINY_TIER_PRESETS
+IndicTinyTamilTTSService = NinadaTTSService
+PocketTamilTTSService = NinadaTTSService
+RasaTamilTTSService = NinadaTTSService
+MmsTamilTTSService = NinadaTTSService
+RASA_SPEAKER_PRESETS = NINADA_VOICE_PRESETS
+RASA_EMOTION_PRESETS = NINADA_TIER_PRESETS
 
-_tts_instance: Optional[IndicTinyTamilTTSService] = None
+_tts_instance: Optional[NinadaTTSService] = None
 
 
-def get_tts_service() -> IndicTinyTamilTTSService:
+def get_tts_service() -> NinadaTTSService:
     global _tts_instance
     if _tts_instance is None:
-        _tts_instance = IndicTinyTamilTTSService()
+        _tts_instance = NinadaTTSService()
     return _tts_instance

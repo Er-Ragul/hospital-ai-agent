@@ -1203,7 +1203,7 @@ class WebRTCPeerSession:
                     except TTSServiceError as load_err:
                         logger.warning("WebRTC TTS pre-warm failed: %s", load_err)
 
-                async def _indic_tiny_tts_worker() -> None:
+                async def _ninada_tts_worker() -> None:
                     nonlocal tts_total_gen_ms, tts_chunks_sent, first_audio_offset_ms, used_binary_audio_dc, replay_sr
                     seq = 0
                     loop = asyncio.get_running_loop()
@@ -1229,7 +1229,7 @@ class WebRTCPeerSession:
                             except TTSServiceError as tts_err:
                                 logger.warning("Skipping non-synthesizable WebRTC TTS clause: %s", tts_err)
                             except Exception as exc:
-                                logger.warning("WebRTC Indic Tiny TTS slice error: %s", exc)
+                                logger.warning("WebRTC Ninada TTS slice error: %s", exc)
                             finally:
                                 loop.call_soon_threadsafe(slice_q.put_nowait, None)
 
@@ -1276,7 +1276,7 @@ class WebRTCPeerSession:
                         finally:
                             await producer
 
-                tts_worker_task = asyncio.create_task(_indic_tiny_tts_worker())
+                tts_worker_task = asyncio.create_task(_ninada_tts_worker())
 
             stream_buf = ""
             sentences_enqueued = 0

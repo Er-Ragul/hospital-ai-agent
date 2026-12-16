@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import psutil
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import hf_hub_download
 
 from app.config import Settings, get_settings
 from app.models.registry import MODEL_SPECS, ModelSpec, ModelStatus
@@ -140,38 +140,23 @@ class ModelManager:
         )
 
         try:
-            if model_id == "indic_tiny_tts":
-                snapshot_download(
-                    repo_id=spec.repo_id,
-                    revision=spec.revision,
-                    local_dir=str(model_dir),
-                    allow_patterns=[
-                        "onnx/*",
-                        "config.json",
-                        "MANIFEST.json",
-                        "LICENSE.md",
-                        "README.md",
-                        "indic_tiny_tts/**",
-                    ],
-                )
-            else:
-                for fspec in spec.files:
-                    target = model_dir / fspec.filename
-                    if target.is_file() and target.stat().st_size > 0 and not force:
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        downloaded_path = hf_hub_download(
-                            repo_id=spec.repo_id,
-                            filename=fspec.filename,
-                            revision=spec.revision,
-                            local_dir=str(model_dir),
-                        )
-                        logger.info("Cached %s -> %s", fspec.filename, downloaded_path)
-                    except Exception as file_err:
-                        if fspec.required:
-                            raise
-                        logger.warning("Optional file %s skipped for %s: %s", fspec.filename, model_id, file_err)
+            for fspec in spec.files:
+                target = model_dir / fspec.filename
+                if target.is_file() and target.stat().st_size > 0 and not force:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    downloaded_path = hf_hub_download(
+                        repo_id=spec.repo_id,
+                        filename=fspec.filename,
+                        revision=spec.revision,
+                        local_dir=str(model_dir),
+                    )
+                    logger.info("Cached %s -> %s", fspec.filename, downloaded_path)
+                except Exception as file_err:
+                    if fspec.required:
+                        raise
+                    logger.warning("Optional file %s skipped for %s: %s", fspec.filename, model_id, file_err)
 
             ok_after, missing_after, total_bytes = self.verify_files(model_id)
             if not ok_after:
